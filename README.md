@@ -84,6 +84,8 @@ Default locations:
 
 `config-path.txt` in the application directory resolves the active configuration. Source checkouts use the JSON file beside the scripts. Installation migrates existing configuration with backups, and stages application updates with rollback on deployment failure. Keep configuration backups until the upgraded app works on your desk.
 
+Install the complete setup package when upgrading to the worker version. The installed executables are `app\MonitorTools.exe` and `app\MonitorTools.Worker.exe` beneath the application root above. A source-code push or local build does not update an installed copy. If profiles change while setup is open, installation stops rather than overwriting the newer edit; reopen setup to load those settings.
+
 Use **Monitor Tools** in Windows Installed Apps to repair or uninstall. Configuration is preserved by default. For manual deployment, `Setup.cmd` remains available. Custom installation directories receive a separate sibling data directory.
 
 The standalone `Install-ProfileHotkeys.ps1` still supports legacy shortcut hotkeys. Avoid registering the same keys in both shortcuts and the tray app. Remove those shortcuts with `Install-ProfileHotkeys.ps1 -Uninstall` before using tray hotkeys.
@@ -125,6 +127,8 @@ pwsh -NoProfile -File .\tests\Run-AllTests.ps1
 The build produces `dist\Setup.exe`, `dist\MonitorTools.exe`, and `dist\MonitorTools.Worker.exe`. Use the installer to deploy the complete application. Tests use mock monitor calls and isolated installation files, never real input changes. Worker tests cover input/scene validation, queue priority, crash recovery, configuration backups, privacy, and process lifetime. Topology tests verify native structure layouts in both x86 and x64. `Setup.exe --verify-package` checks extraction without discovery; `Setup.exe --render-preview <absolute-png-path>` renders sample setup UI.
 
 See [worker architecture](docs/WORKER-ARCHITECTURE.md) for the control protocol, backend boundary, and performance measurement limits. The PowerShell command-line and setup calibration paths remain supported.
+
+For development continuity, start with the [session handoff](docs/SESSION-HANDOFF.md), [changelog](docs/CHANGELOG.md), and [worker decision record](docs/decisions/0001-persistent-csharp-worker.md). The handoff distinguishes local test passes, hosted CI failures, installed state, and pending physical verification.
 
 **Visual integration tests run automatically in CI** and with `-IncludeExecutable`. Nine screenshot baselines cover setup states, scrolling, compact windows, and editing/saving a profile. They check real compiled WinForms controls with synthetic data, without switching your monitors. Run just these tests with `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Visual.ps1` after building. Open `build/visual-tests/index.html` for results; CI retains screenshots and highlighted differences on failure. See [visual test instructions](tests/visual/README.md) for coverage, rendering limits, and deliberate baseline updates.
 

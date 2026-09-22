@@ -4,7 +4,9 @@ These are historical observations from the original installation, not prerequisi
 
 **Resolved on Twingo, 2026-09-15:** individual switching and return tests confirmed `0x05` for HDMI and `0x0F` for DisplayPort on all three monitors. HDMI leads to Twingo on the sides and to the other computer on the center monitor. See [the verified mapping](../TESTING-NOTES.md). The observations below retain the earlier investigation; examples use standard aliases for users of other hardware.
 
-## What is installed
+The September 17 read-only topology check subsequently placed the left monitor on AMD graphics and the center/right monitors on NVIDIA graphics. That observation and the new worker's verification limits are recorded in the [session handoff](SESSION-HANDOFF.md). The driver/package details below remain the original snapshot.
+
+## Driver package observed during the original investigation
 
 - Samsung monitor INF package: `oem88.inf` (original name `s27dg60xs.inf`)
 - Samsung monitor profile file: `C:\WINDOWS\system32\spool\drivers\color\S27DG60xS.icm`

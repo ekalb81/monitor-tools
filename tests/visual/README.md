@@ -28,6 +28,8 @@ GitHub Actions runs the suite on pull requests, pushes to `main`, version tags, 
 
 Open `build/visual-tests/index.html` for expected, actual, and highlighted differences. JSON results and control bounds accompany the PNGs. CI uploads the directory as `visual-test-results` even on failure, with 14-day retention. The release job uploads a separate report. Each run clears this generated directory to prevent stale results.
 
+An earlier failing suite can prevent visual rendering from starting; in that case the upload step has no report to retain. Check the failed step before treating an absent report as a screenshot failure. Worker queue/transport tests run separately from these UI fixtures. Dated run outcomes are recorded in [testing notes](../../TESTING-NOTES.md) and the [session handoff](../../docs/SESSION-HANDOFF.md).
+
 ## Reviewing intentional changes
 
 ```powershell

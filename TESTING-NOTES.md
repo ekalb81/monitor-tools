@@ -2,6 +2,14 @@
 
 This file captures the important observed behaviors from interactive testing so they are not lost.
 
+## Continuity review (September 21, 2026)
+
+The worker implementation was pushed as `14cbfe3`. See the [session handoff](docs/SESSION-HANDOFF.md) for the commit timeline, architecture decisions, installed-state boundary, and next steps.
+
+Local passes below remain valid historical observations, but hosted validation differs: [GitHub Actions run 35298367790](https://github.com/ekalb81/monitor-tools/actions/runs/35298367790) built the worker commit successfully, then failed in `Test-WorkerClient.ps1` / `TestProductionTransport` with `Invalid JSON primitive` and an unexpected worker exit. Later executable suites, visual fixtures, and the PowerShell 7 step were not reached. Root cause has not been established. This documentation review records the failure; it does not establish a fix.
+
+During the September 17 upgrade, the user completed individual guided return tests and setup retained those verified records. The inspected whole-profile calibration record was still untested. Earlier confirmed PowerShell full-desk switching does not validate the new compiled tray path. The worker build was not deployed by the implementation session; no subsequent installation or physical verification was confirmed in this conversation.
+
 ## Compiled worker checks (September 17, 2026)
 
 The tray now uses a persistent C# worker for profile switching and discovery. Automated tests cover both engines, complete-plan validation, partial results, bounded retries, worker priority/coalescing, timeout and crash recovery without replay, UTF-8 process transport, configuration backups, diagnostics redaction, and x86/x64 topology structure layouts. The Windows PowerShell 5.1 executable suite, including all nine visual fixtures, passed. PowerShell 7 runs the script compatibility suites.
@@ -18,7 +26,7 @@ Automated suites use separate native mocks for monitor control and identity. The
 
 Observed implementation validation: `Run-AllTests.ps1 -IncludeExecutable` passed on Windows PowerShell **5.1.26100.9444**; `Run-AllTests.ps1` passed on PowerShell **7.6.5**. The six headless editor/setup behavior cases passed, including duplicate friendly labels, scene/hotkey preservation, legacy targets, and calibration invalidation. Version **2.0.0** compiled successfully; embedded-package verification and sample setup rendering passed. `git diff --check` passed. The produced installer is unsigned; signing and remote release publication were not exercised.
 
-The new guided calibration flow, brightness/volume scenes, and tray hotkeys still need user-observed testing on the actual desk. Earlier confirmed `0x05`/`0x0F` input results below remain the hardware evidence; software test passes are not visual switching verification.
+At this implementation checkpoint, guided calibration, brightness/volume scenes, and tray hotkeys still required desk testing. The later individual setup tests are recorded above; brightness/volume scenes and the compiled tray switching path still lack user-observed verification. Earlier confirmed `0x05`/`0x0F` input results below remain the hardware evidence; software test passes are not visual switching verification.
 
 ## Upgrade hotkey handoff (September 17, 2026)
 
@@ -30,7 +38,7 @@ Legacy shortcut removal now clears and saves each binding, flushes its shell upd
 
 Nine client-area fixtures render the compiled setup and profile editor with synthetic data at 96 DPI. They cover default/verified/failed/busy setup states, compact sizes, six-monitor scrolling, and editing/saving a brightness scene. Initial layout assertions caught the editor grid covering its instructions and clipped column headings; docking order and automatic heading height were corrected. Reviewed PNG baselines and repeated local comparisons pass. Comparator self-tests also reject missing content, moved controls, dimension changes, and corrupt inputs.
 
-These tests run with `Run-AllTests.ps1 -IncludeExecutable` and in the Windows workflow. Reports live in `build/visual-tests/`; baseline updates are explicit and disabled in CI. Local verification used Windows 11; the pinned `windows-2022` hosted workflow has not yet been run for this change. Classic control rendering reduces theme differences but does not establish high-DPI or physical DDC/CI coverage.
+These tests run with `Run-AllTests.ps1 -IncludeExecutable` and in the Windows workflow. Reports live in `build/visual-tests/`; baseline updates are explicit and disabled in CI. Local verification used Windows 11. As checked September 21, hosted runs for `10804e0` and `809465a` passed; the `14cbfe3` run failed earlier in worker-client tests and never reached visual rendering. Classic control rendering reduces theme differences but does not establish high-DPI or physical DDC/CI coverage.
 
 ## Verified Twingo setup: 2026-09-15
 

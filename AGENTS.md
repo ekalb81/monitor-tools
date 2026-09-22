@@ -1,5 +1,7 @@
 # Repository Guidelines
 
+For continuity, read `docs/SESSION-HANDOFF.md` before resuming work. It records commit milestones, decisions, local versus hosted test outcomes, installation state, and pending physical verification. Update it and `TESTING-NOTES.md` when those facts change; keep release-facing changes in `docs/CHANGELOG.md`.
+
 ## Project Structure & Module Organization
 
 This Windows-only repository switches monitor inputs through DDC/CI:
@@ -22,10 +24,11 @@ This Windows-only repository switches monitor inputs through DDC/CI:
 Scripts need no build. `Build-Setup.ps1` builds setup, tray, and worker executables using the .NET Framework compiler. Run from the repository root:
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Build-Setup.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-AllTests.ps1 -IncludeExecutable
+pwsh -NoProfile -File .\tests\Run-AllTests.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Switch-MonitorInput.ps1 -List
 .\Other-PC.cmd -WhatIf
-.\This-PC.cmd -WhatIf
-.\Install-ProfileHotkeys.ps1
 ```
 
 `-List` reads inventory; `-IncludeCapabilities` adds deeper queries. Previews validate assignments without changing inputs. The tray app owns installed hotkeys; the standalone shortcut installer supports legacy use. Only intentionally chosen calibration tests and profile applications switch inputs.

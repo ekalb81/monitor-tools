@@ -1,10 +1,14 @@
 # Control worker architecture
 
+The [decision record](decisions/0001-persistent-csharp-worker.md) explains the alternatives and trade-offs. See the [session handoff](SESSION-HANDOFF.md) for implementation, deployment, and CI status.
+
 ## Runtime
 
 `app/Tray.cs` owns hotkeys and WinForms controls. `app/WorkerClient.cs` launches one hidden `app/MonitorTools.Worker.exe` child on demand. The compiled engine in `engine/` executes tray discovery and profile requests directly through Windows DDC/CI. There is no PowerShell startup or runtime C# compilation on that path.
 
 The worker uses inherited standard-input/output pipes with newline-delimited JSON. Requests carry a correlation `id`, `action`, and action fields. Responses carry the same `id`, `success`, a serialized `payload`, and an optional `error`. Supported actions are `ping`, `list`, `profile`, `saveConfig`, and `diagnostics`. The executable has no public listening port or service registration.
+
+The client accepts at most 64 queued requests, limits request frames to 1 MiB and response frames to 4 MiB, and matches each reply to its request ID. Tray timeouts are 120 seconds for profiles/diagnostics, 60 seconds for inventory, and 30 seconds for saving; they cover dispatched work, including worker startup, rather than time spent waiting in the queue.
 
 ## Scheduling and recovery
 
@@ -21,6 +25,8 @@ Background inventory omits current-input VCP reads. Detailed diagnostics opt int
 The backend interface permits future NVIDIA/AMD integrations. This version uses the Windows backend. Vendor-specific control needs separate hardware evidence; changing language cannot remove monitor firmware delays.
 
 The installer and command-line scripts retain their existing PowerShell engine, including `-WhatIf` and guided return tests. Their behavior is tested separately from the new compiled engine. Profile edits use the same configuration mutex, atomic replacement, and backups. Unknown metadata such as calibration records survives saves.
+
+Installation holds the configuration mutex during activation/save and compares the current file with the version read earlier. A concurrent edit aborts deployment without restoring stale configuration over the newer file. Shutdown verifies exact executable paths and tolerates a termination exception only when the process has actually exited.
 
 ## Validation and measurements
 

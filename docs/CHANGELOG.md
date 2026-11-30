@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-These entries describe work on `main` through `c9c779e`, which holds the November 30, 2026 review fixes. The build version remains `2.0.0`; this heading does not assert a published release. Hosted CI passed for `c9c779e`. See the [session handoff](SESSION-HANDOFF.md) for current evidence.
+These entries describe work on `main` through `c9c779e`, which holds the November 30, 2026 review fixes. The build version is `2.1.0`, bumped on November 30, 2026 so that a new install can be told apart from the September `2.0.0` build; no tag exists and this heading does not assert a published release. Hosted CI passed for `c9c779e`. See the [session handoff](SESSION-HANDOFF.md) for current evidence.
 
 ### Added
 

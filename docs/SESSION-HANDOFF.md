@@ -19,11 +19,11 @@ A full review found the hardware-safety core sound (complete-plan validation bef
 
 **Not exercised.** The tray's new dialog guards, exception handling, and balloon were compile-checked and unit-tested where headless tests could reach them; the real tray was not launched. Installer changes were tested against isolated temporary roots with stand-in executables, never against the real installation.
 
-**Installed state on Twingo, inspected November 30.** The installed copy is still the September 18 build from before the worker: `app\MonitorTools.exe` is present and `app\MonitorTools.Worker.exe` is not. Its manifest reports `2.0.0`, the same version as current sources, so bump `VERSION` before installing a new build. It is in daily use; operation logs run through late November.
+**Installed state on Twingo, inspected November 30.** The installed copy is still the September 18 build from before the worker: `app\MonitorTools.exe` is present and `app\MonitorTools.Worker.exe` is not. Its manifest reports `2.0.0`. `VERSION` was bumped to `2.1.0` after this inspection, so an installed copy that reports `2.1.0` is a build of the current sources. It is in daily use; operation logs run through late November.
 
 **Open items.**
 
-1. Bump `VERSION`, install the current build through `dist\Setup.exe`, and confirm the tray has its worker.
+1. Install the current build (`2.1.0`) through `dist\Setup.exe`, and confirm the tray has its worker. This will be the first run of the revised installer against a real installation.
 2. Verify switching and return with the compiled tray path on the desk and record the visible result in `TESTING-NOTES.md`.
 3. Test a brightness/volume scene on the desk. Scene write order (input first) was deliberately left unchanged; see the [configuration reference](CONFIGURATION.md).
 4. Choose a license; the repository is public and has none.
@@ -42,7 +42,7 @@ The implementation was committed and pushed to `main`:
 | `14cbfe3` | Persistent C# worker, asynchronous tray commands, queue/recovery tests, GPU topology, and upgrade safeguards. |
 | `c9c779e` | November 30 review fixes: worker byte-order mark, setup and installer safeguards, editor validation, backup retention, test and CI repairs. |
 
-`VERSION` remains `2.0.0`; neither the worker work nor the review fixes created a release tag or published a signed installer. Build artifacts are ignored by Git. A pushed source commit does not upgrade an installed copy.
+`VERSION` is `2.1.0`, bumped from `2.0.0` on November 30 without a tag; neither the worker work nor the review fixes created a release tag or published a signed installer. Build artifacts are ignored by Git. A pushed source commit does not upgrade an installed copy.
 
 ## What happened on Twingo
 

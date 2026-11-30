@@ -11,7 +11,9 @@ A full review found the hardware-safety core sound (complete-plan validation bef
 - `TestProductionTransport` / `Invalid JSON primitive` (run 35298367790): reproduced locally by launching `tests\Test-WorkerClient.ps1` under `chcp 65001`; it passed under 437. With a UTF-8 parent console, .NET Framework's `Process.Start` writes a byte-order mark into the worker's redirected input before the first request, and neither the worker nor the test stub skipped it. `tests\Test-WorkerService.ps1` failed the same way against the real worker, so this was a product defect, not only a test artifact: a tray on a system whose ANSI code page is 65001 would never have reached its worker. Fixed in `engine/Worker.cs`; both suites now also run under 65001.
 - `Test-Engine.ps1` "expected '3', received '1'" ([run 35675839016](https://github.com/ekalb81/monitor-tools/actions/runs/35675839016), the documentation commit): the test chose the "latest" operation log by file name. Names carry a timestamp and a random GUID, and Windows PowerShell 5.1's clock advances in steps (0.5–1 ms measured on Twingo), so two logs written within one step sort by GUID. This cause is inferred from the code and the received value, not reproduced. The test now reads the file its own operation created. `MonitorTools.Common.ps1`, `Export-Diagnostics.ps1`, and `engine/WorkerDiagnostics.cs` still order records by name for retention and "latest 20"; a tie there can only misorder records written within the same clock step.
 
-**Local validation on November 30** used Windows PowerShell **5.1.26100.9818** and PowerShell **7.6.10**. `Build-Setup.ps1` succeeded, `Run-AllTests.ps1 -IncludeExecutable` passed on 5.1, and `Run-AllTests.ps1` passed on 7. The two worker suites also passed when launched under code page 65001. **The pixel comparison of the nine visual fixtures was skipped**, because font smoothing is turned off for this Windows account (`HKCU\Control Panel\Desktop\FontSmoothing = 0`) while the baselines were captured with ClearType; layout assertions ran and passed. The setup window and profile editor code changed, and the evidence that their rendering did not is indirect: a forced comparison (`-RequirePixelComparison`) reported the same changed-pixel ratio for every fixture before and after the changes, to eight decimal places, so the only differences from the baselines remain the text antialiasing. That is not a passing pixel comparison. **Hosted CI has not run on these changes**, and the `@v7` action versions and the CI font-smoothing check have never run there.
+**Local validation on November 30** used Windows PowerShell **5.1.26100.9818** and PowerShell **7.6.10**. `Build-Setup.ps1` succeeded, `Run-AllTests.ps1 -IncludeExecutable` passed on 5.1, and `Run-AllTests.ps1` passed on 7. The two worker suites also passed when launched under code page 65001. **The pixel comparison of the nine visual fixtures was skipped**, because font smoothing is turned off for this Windows account (`HKCU\Control Panel\Desktop\FontSmoothing = 0`) while the baselines were captured with ClearType; layout assertions ran and passed. The setup window and profile editor code changed, and the evidence that their rendering did not is indirect: a forced comparison (`-RequirePixelComparison`) reported the same changed-pixel ratio for every fixture before and after the changes, to eight decimal places, so the only differences from the baselines remain the text antialiasing. That is not a passing pixel comparison.
+
+**Hosted CI is green.** The fixes were committed as `c9c779e` and pushed to `main` on November 30. Before the push, a fresh clone of that commit (LF line endings, tracked files only) built and passed both suites locally. [Run 46506935040](https://github.com/ekalb81/monitor-tools/actions/runs/46506935040) then passed every step on the hosted runner with the `@v7` actions: build, the Windows PowerShell and executable suites, and the PowerShell 7 suites. Its visual suite compared all nine fixtures against their baselines and passed, which is the pixel verification the local run could not give. This is the first passing hosted run since the worker commit.
 
 **Review of the fixes.** Two independent reviews of the first round found further defects, all fixed and tested before this record was written. The most serious: carrying forward an undetected monitor made the install-time profile preview fail, so setup could not install while a saved monitor was asleep. Others included setup and the installer choosing different profile files, a failed rollback followed by deletion of the preserved copy, and an editor rule that blocked saving any configuration containing an empty profile.
 
@@ -21,11 +23,10 @@ A full review found the hardware-safety core sound (complete-plan validation bef
 
 **Open items.**
 
-1. Push and obtain a passing hosted CI run. CI always runs the pixel comparison; if it fails and the hosted session does not report ClearType, the failure output leads with that difference.
-2. Bump `VERSION`, install the current build through `dist\Setup.exe`, and confirm the tray has its worker.
-3. Verify switching and return with the compiled tray path on the desk and record the visible result in `TESTING-NOTES.md`.
-4. Test a brightness/volume scene on the desk. Scene write order (input first) was deliberately left unchanged; see the [configuration reference](CONFIGURATION.md).
-5. Choose a license; the repository is public and has none.
+1. Bump `VERSION`, install the current build through `dist\Setup.exe`, and confirm the tray has its worker.
+2. Verify switching and return with the compiled tray path on the desk and record the visible result in `TESTING-NOTES.md`.
+3. Test a brightness/volume scene on the desk. Scene write order (input first) was deliberately left unchanged; see the [configuration reference](CONFIGURATION.md).
+4. Choose a license; the repository is public and has none.
 
 The sections below are the September record. Where they say the CI root cause is unknown or name only one failure, this section supersedes them.
 
@@ -39,8 +40,9 @@ The implementation was committed and pushed to `main`:
 | `10804e0` | Guided calibration, tray profiles/hotkeys, scenes, installation lifecycle, diagnostics, and automatic visual tests. |
 | `809465a` | Legacy shortcut hotkey handoff and bounded registration retries. |
 | `14cbfe3` | Persistent C# worker, asynchronous tray commands, queue/recovery tests, GPU topology, and upgrade safeguards. |
+| `c9c779e` | November 30 review fixes: worker byte-order mark, setup and installer safeguards, editor validation, backup retention, test and CI repairs. |
 
-`VERSION` remains `2.0.0`; the worker work did not create a release tag or publish a signed installer. Build artifacts are ignored by Git. A pushed source commit does not upgrade an installed copy.
+`VERSION` remains `2.0.0`; neither the worker work nor the review fixes created a release tag or published a signed installer. Build artifacts are ignored by Git. A pushed source commit does not upgrade an installed copy.
 
 ## What happened on Twingo
 

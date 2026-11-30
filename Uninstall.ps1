@@ -86,13 +86,35 @@ try {
         Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name MonitorTools -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MonitorTools' -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if ($RemoveConfiguration -and (Test-Path -LiteralPath $configPath)) {
+    if ($RemoveConfiguration) {
+        # Remove the profiles and the copies setup and saves made of them (they contain monitor serials
+        # and device paths). Anything else in the data directory belongs to the user and is kept.
         $configDirectory = Split-Path -Parent $configPath
-        Remove-Item -LiteralPath $configPath -Force
-        if ((Test-Path -LiteralPath $configDirectory) -and @(Get-ChildItem -LiteralPath $configDirectory -Force).Count -eq 0) {
-            Remove-Item -LiteralPath $configDirectory
+        $configName = [IO.Path]::GetFileName($configPath)
+        $legacyBackupPattern = '^' + [regex]::Escape($configName) + '\.legacy-\d{8}-\d{6}\.bak$'
+        $configurationFiles = New-Object System.Collections.Generic.List[string]
+        if (Test-Path -LiteralPath $configPath -PathType Leaf) { $configurationFiles.Add($configPath) }
+        foreach ($backup in (Get-MonitorToolsConfigBackups -Path $configPath)) { $configurationFiles.Add($backup) }
+        # The first release saved timestamped backups beside the profiles inside the application folder.
+        foreach ($backup in (Get-MonitorToolsConfigBackups -Path (Join-Path $installDirectory 'monitor-profiles.json'))) { $configurationFiles.Add($backup) }
+        if ([IO.Directory]::Exists($configDirectory)) {
+            foreach ($file in [IO.Directory]::GetFiles($configDirectory)) {
+                $name = [IO.Path]::GetFileName($file)
+                # Legacy migration copies, and staging files left by an interrupted save.
+                if ([regex]::IsMatch($name, $legacyBackupPattern) -or [regex]::IsMatch($name, '^\.profiles-[0-9a-f]{32}\.tmp$')) { $configurationFiles.Add($file) }
+            }
+        }
+        foreach ($file in $configurationFiles) { Remove-Item -LiteralPath $file -Force }
+        if ([IO.Directory]::Exists($configDirectory)) {
+            $remaining = @(Get-ChildItem -LiteralPath $configDirectory -Force)
+            if ($remaining.Count -eq 0) { Remove-Item -LiteralPath $configDirectory }
+            elseif (-not $Quiet) {
+                Write-Warning "Other files remain in '$configDirectory'; they were preserved: $(($remaining | ForEach-Object Name) -join ', ')"
+            }
         }
     }
+    # Leftover stage and rollback folders would let a later setup "restore" this removed version.
+    Remove-MonitorToolsDeploymentSiblings -InstallDirectory $installDirectory -IncludeRollbacks -Confirm:$false
     foreach ($ownedPath in $ownedPaths) {
         Remove-Item -LiteralPath $ownedPath -Force -ErrorAction SilentlyContinue
     }

@@ -44,12 +44,16 @@ namespace MonitorTools.Engine
             finally { if (lifetime != null) lifetime.Dispose(); if (parent != null) parent.Dispose(); }
         }
 
+        // A parent whose console input encoding is UTF-8 (code page 65001) has Process.Start write a
+        // BOM into the redirected stdin pipe before the client's own writer is attached. Console.In
+        // does not skip it, so a leading U+FEFF is ignored rather than failing the first request.
         internal static string ReadRequest(TextReader reader)
         {
             var line = new StringBuilder();
             int value;
             while ((value = reader.Read()) != -1)
             {
+                if (value == 0xFEFF && line.Length == 0) continue;
                 if (value == '\n') return line.ToString().TrimEnd('\r');
                 if (line.Length >= 1024 * 1024) throw new InvalidDataException("Worker request exceeds 1 MiB.");
                 line.Append((char)value);

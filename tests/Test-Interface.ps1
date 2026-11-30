@@ -40,34 +40,7 @@ try {
         (Join-Path $RepoRoot 'installer\Setup.cs')
     if ($LASTEXITCODE -ne 0) { throw "Setup interface compilation failed ($LASTEXITCODE)." }
 
-    [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'app'))
-    Copy-Item -LiteralPath (Join-Path $RepoRoot 'app\Invoke-TrayCommand.ps1') -Destination (Join-Path $testRoot 'app\Invoke-TrayCommand.ps1')
-    [IO.File]::WriteAllText((Join-Path $testRoot 'config-path.txt'), (Join-Path $testRoot 'profiles.json'))
-    [IO.File]::WriteAllText((Join-Path $testRoot 'profiles.json'), '{"schemaVersion":2,"profiles":{"work":{"id-test":"displayport1"}}}')
-    [IO.File]::WriteAllText((Join-Path $testRoot 'Switch-MonitorInput.ps1'), @'
-param([switch]$List,[switch]$PassThru,[string]$Profile,[string]$ConfigPath,[string]$MonitorId)
-if ($List) { [pscustomobject]@{ StableId='id-test'; Position='center'; IdentityStatus='edid-serial' }; return }
-[pscustomobject]@{ Profile=$Profile; MonitorId=$MonitorId; ConfigPath=$ConfigPath; Status='accepted' }
-'@)
-    [IO.File]::WriteAllText((Join-Path $testRoot 'MonitorTools.Common.ps1'), @'
-function Get-MonitorToolsConfigPath { param([string]$Root) return (Join-Path $Root 'profiles.json') }
-function Save-MonitorToolsConfig { param($Config,[string]$Path) [IO.File]::WriteAllText($Path, ($Config | ConvertTo-Json -Depth 20)) }
-'@)
-
-    $temporaryRoot = [IO.Path]::GetTempPath()
-    $requestPath = Join-Path $temporaryRoot ('monitor-tools-request-' + [Guid]::NewGuid().ToString('N') + '.json')
-    [IO.File]::WriteAllText($requestPath, '{"action":"profile","profile":"work","monitorId":"id-test"}')
-    $profileOutput = & (Join-Path $testRoot 'app\Invoke-TrayCommand.ps1') -RequestPath $requestPath | ConvertFrom-Json
-    Assert-True ($profileOutput.Success -and $profileOutput.Results[0].Profile -eq 'work' -and $profileOutput.Results[0].MonitorId -eq 'id-test') 'Tray bridge did not preserve the profile and monitor ID.'
-    Assert-True (-not (Test-Path -LiteralPath $requestPath)) 'Tray bridge did not remove its temporary request.'
-
-    $requestPath = Join-Path $temporaryRoot ('monitor-tools-request-' + [Guid]::NewGuid().ToString('N') + '.json')
-    [IO.File]::WriteAllText($requestPath, '{"action":"saveConfig","config":{"schemaVersion":2,"profiles":{"split":{"id-test":"0x05"}},"settings":{"theme":"system"}}}')
-    [void](& (Join-Path $testRoot 'app\Invoke-TrayCommand.ps1') -RequestPath $requestPath)
-    $saved = Get-Content -LiteralPath (Join-Path $testRoot 'profiles.json') -Raw | ConvertFrom-Json
-    Assert-True ($saved.profiles.split.'id-test' -eq '0x05' -and $saved.settings.theme -eq 'system') 'Tray configuration save did not preserve the schema data.'
-
-    Write-Output 'PASS: setup/tray compilation, safe request bridge, and schema-2 saves'
+    Write-Output 'PASS: setup/tray compilation and tray hotkey parsing'
 }
 finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)

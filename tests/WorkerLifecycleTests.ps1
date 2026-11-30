@@ -108,4 +108,35 @@ catch { $failed = $_.Exception.Message -match 'Injected termination' }
 Assert-WorkerLifecycle $failed 'A real process termination failure was suppressed.'
 Assert-WorkerLifecycle (($script:events -join ',') -match 'dispose:denied') 'A failed termination did not dispose the process object.'
 
-Write-Host 'PASS: exact-path shutdown order, exit race, real failure, preview behavior, and bounded wait'
+# Detecting the running tray is read-only and matches only this installation's executable.
+$script:events.Clear()
+$installedTray = New-FakeMonitorToolsProcess -Label installed -Path $trayPath.ToUpperInvariant()
+$otherTray = New-FakeMonitorToolsProcess -Label other -Path $foreignPath
+$script:processes = @{ MonitorTools = @($otherTray, $installedTray); 'MonitorTools.Worker' = @() }
+Assert-WorkerLifecycle (Test-MonitorToolsTrayRunning -Root $root) 'The installed tray was not detected.'
+$joined = $script:events -join ','
+Assert-WorkerLifecycle ($joined -notmatch 'kill:') 'Tray detection stopped a process.'
+Assert-WorkerLifecycle ($joined -match 'dispose:other' -and $joined -match 'dispose:installed') 'Tray detection did not dispose process objects.'
+$script:events.Clear()
+$script:processes = @{ MonitorTools = @((New-FakeMonitorToolsProcess -Label elsewhere -Path $foreignPath)); 'MonitorTools.Worker' = @() }
+Assert-WorkerLifecycle (-not (Test-MonitorToolsTrayRunning -Root $root)) 'A tray from another directory was treated as this installation.'
+$script:processes = @{ MonitorTools = @(); 'MonitorTools.Worker' = @() }
+Assert-WorkerLifecycle (-not (Test-MonitorToolsTrayRunning -Root $root)) 'No running tray was reported as running.'
+
+# Restarting honors WhatIf and refuses a missing executable; no process is launched here.
+[void][IO.Directory]::CreateDirectory((Split-Path -Parent $trayPath))
+try {
+    $failed = $false
+    try { Start-MonitorToolsTray -Root $root -Confirm:$false } catch { $failed = $_.Exception.Message -match 'not installed' }
+    Assert-WorkerLifecycle $failed 'Restarting a missing tray did not fail clearly.'
+    [IO.File]::WriteAllBytes($trayPath, [byte[]](0))
+    Start-MonitorToolsTray -Root $root -WhatIf
+}
+finally {
+    $resolved = [IO.Path]::GetFullPath($root)
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+    if (-not $resolved.StartsWith($temp, [StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Leaf $resolved) -notmatch '^monitor-tools-lifecycle-root-[0-9a-f]{32}$') { throw 'Unexpected lifecycle cleanup path.' }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
+
+Write-Host 'PASS: exact-path shutdown order, exit race, real failure, preview behavior, bounded wait, and tray detection/restart preview'

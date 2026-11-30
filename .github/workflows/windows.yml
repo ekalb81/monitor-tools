@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build setup and tray
         shell: powershell
         run: ./Build-Setup.ps1
@@ -27,13 +27,13 @@ jobs:
         run: ./tests/Run-AllTests.ps1
       - name: Upload visual test report and screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: visual-test-results
           path: build/visual-tests/
           if-no-files-found: warn
           retention-days: 14
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: monitor-tools-unsigned
           path: dist/*.exe
@@ -46,7 +46,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify release version
         shell: powershell
         run: |
@@ -78,7 +78,7 @@ jobs:
         run: ./tests/Run-AllTests.ps1 -IncludeExecutable
       - name: Upload release visual test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-visual-test-results
           path: build/visual-tests/

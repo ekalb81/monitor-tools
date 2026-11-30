@@ -7,13 +7,22 @@ param(
     [switch]$StartAtLogin,
     [switch]$PreserveRegistration,
     [switch]$SkipRegistration,
+    # SHA-256 of the exact profile bytes the caller read, or 'absent' when no profile file existed.
+    [ValidatePattern('^([0-9a-fA-F]{64}|absent)$')][string]$ExpectedConfigurationHash,
     [ValidateRange(1, 300)][int]$DeploymentMutexWaitSeconds = 60,
     [Parameter(DontShow = $true)][switch]$TestFailureAfterActivation,
-    [Parameter(DontShow = $true)][switch]$TestFailureBeforeActivation
+    [Parameter(DontShow = $true)][switch]$TestFailureBeforeActivation,
+    [Parameter(DontShow = $true)][switch]$TestInterruptBetweenMoves,
+    [Parameter(DontShow = $true)][switch]$TestCleanupFailure,
+    [Parameter(DontShow = $true)][switch]$TestRollbackFailure,
+    # With -SkipRegistration, stands in for the sign-in (Run) command so tests never read the registry.
+    [Parameter(DontShow = $true)][string]$TestStartupCommand,
+    [Parameter(DontShow = $true)][ValidateSet('', 'Elevated', 'NotElevated')][string]$TestElevation = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$configurationChangedMessage = 'Profiles changed while setup was open. Run setup again to use the latest settings.'
 
 function Read-YesNo {
     param([string]$Prompt, [bool]$Default = $false)
@@ -38,8 +47,19 @@ function Read-MonitorInput {
     }
 }
 
+function Get-HotkeyAssignments {
+    param([Parameter(Mandatory = $true)]$Config)
+    $property = $Config.PSObject.Properties['hotkeys']
+    if ($null -eq $property -or $null -eq $property.Value -or $property.Value -isnot [pscustomobject]) { return @() }
+    return @($property.Value.PSObject.Properties)
+}
+
 function ConvertTo-CurrentConfiguration {
-    param([Parameter(Mandatory = $true)][string]$Json, [bool]$UseHotkeys)
+    param(
+        [Parameter(Mandatory = $true)][string]$Json,
+        # Preserve: keep hotkeys exactly. Enable: add the defaults only when none exist. Disable: remove them.
+        [ValidateSet('Preserve', 'Enable', 'Disable')][string]$HotkeyMode = 'Preserve'
+    )
     $config = $Json | ConvertFrom-Json
     # Validate before migration so a future schema is rejected rather than silently downgraded.
     Test-MonitorToolsConfig -Config $config | Out-Null
@@ -47,17 +67,14 @@ function ConvertTo-CurrentConfiguration {
         $config | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 2
     }
     else { $config.schemaVersion = 2 }
-    if ($UseHotkeys) {
+    if ($HotkeyMode -eq 'Enable' -and @(Get-HotkeyAssignments -Config $config).Count -eq 0) {
+        $defaults = [pscustomobject][ordered]@{ 'this-pc' = 'Ctrl+Alt+1'; 'other-pc' = 'Ctrl+Alt+2' }
         if ($null -eq $config.PSObject.Properties['hotkeys']) {
-            $config | Add-Member -NotePropertyName hotkeys -NotePropertyValue ([pscustomobject]@{})
+            $config | Add-Member -NotePropertyName hotkeys -NotePropertyValue $defaults
         }
-        foreach ($default in @{ 'this-pc' = 'Ctrl+Alt+1'; 'other-pc' = 'Ctrl+Alt+2' }.GetEnumerator()) {
-            if ($null -eq $config.hotkeys.PSObject.Properties[$default.Key]) {
-                $config.hotkeys | Add-Member -NotePropertyName $default.Key -NotePropertyValue $default.Value
-            }
-        }
+        else { $config.hotkeys = $defaults }
     }
-    elseif ($null -ne $config.PSObject.Properties['hotkeys']) {
+    elseif ($HotkeyMode -eq 'Disable' -and $null -ne $config.PSObject.Properties['hotkeys']) {
         $config.PSObject.Properties.Remove('hotkeys')
     }
     return ($config | ConvertTo-Json -Depth 20)
@@ -81,6 +98,16 @@ function Get-Sha256 {
     finally { $algorithm.Dispose(); $stream.Dispose() }
 }
 
+function Test-ConfigurationExpectation {
+    param([byte[]]$Bytes, [Parameter(Mandatory = $true)][string]$ExpectedHash)
+    if ($ExpectedHash -eq 'absent') { return ($null -eq $Bytes) }
+    if ($null -eq $Bytes) { return $false }
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { $actual = [BitConverter]::ToString($algorithm.ComputeHash($Bytes)).Replace('-', '') }
+    finally { $algorithm.Dispose() }
+    return $actual.Equals($ExpectedHash, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Get-DeploymentMutexName {
     param([string]$Path)
     $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -90,6 +117,108 @@ function Get-DeploymentMutexName {
         return 'Local\MonitorTools.Install.' + $key
     }
     finally { $algorithm.Dispose() }
+}
+
+function Enter-DeploymentLock {
+    param([string]$Path, [int]$WaitSeconds)
+    $mutex = [Threading.Mutex]::new($false, (Get-DeploymentMutexName -Path $Path))
+    $locked = $false
+    try { $locked = $mutex.WaitOne($WaitSeconds * 1000) }
+    catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) {
+        $mutex.Dispose()
+        throw "Another Monitor Tools setup is updating '$Path'. Try again after it finishes."
+    }
+    return $mutex
+}
+
+function Exit-DeploymentLock {
+    param([Threading.Mutex]$Mutex)
+    try { $Mutex.ReleaseMutex() } finally { $Mutex.Dispose() }
+}
+
+function Test-RecognizedInstallation {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $manifestPath = Join-Path $Path 'install-manifest.json'
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try { if ((Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).product -eq 'Monitor Tools') { return $true } } catch { }
+    }
+    return (Test-Path -LiteralPath (Join-Path $Path 'Switch-MonitorInput.ps1') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Path 'Install.ps1') -PathType Leaf)
+}
+
+function Restore-InterruptedInstallation {
+    param([string]$Target, [string]$Parent, [string]$Leaf)
+    # A setup stopped between its two directory moves leaves no app directory and the previous
+    # installation in a rollback sibling. Put the newest one that belongs here back before deciding
+    # anything else. A rollback with an unreadable or foreign manifest is never restored.
+    if (Test-Path -LiteralPath $Target) { return }
+    $candidates = @(Get-MonitorToolsDeploymentSiblings -InstallDirectory $Target -Kind rollback |
+        ForEach-Object { Get-MonitorToolsSiblingInfo -Directory $_ -InstallDirectory $Target } |
+        Where-Object { $_.Owner -eq 'ours' } | Sort-Object -Property Time -Descending)
+    if ($candidates.Count -eq 0) { return }
+    $source = $candidates[0].Directory.FullName
+    Assert-SafeSiblingPath $source $Parent ('.' + $Leaf + '.rollback-')
+    if (Test-MonitorToolsContainsReparsePoint -Path $source) { throw "The interrupted installation at '$source' contains a reparse point and cannot be restored safely." }
+    Move-Item -LiteralPath $source -Destination $Target
+    Write-Warning "Restored the previous installation from an interrupted setup ($source)."
+}
+
+function Remove-DeploymentSibling {
+    param([string]$Path, [string]$Parent, [string]$ExpectedPrefix, [switch]$InjectFailure)
+    # This run's own staging folders are housekeeping: report a failure, never fail the installation.
+    try {
+        if ($InjectFailure) { throw 'Injected cleanup failure.' }
+        Assert-SafeSiblingPath $Path $Parent $ExpectedPrefix
+        if (Test-MonitorToolsContainsReparsePoint -Path $Path) { throw 'It contains a reparse point.' }
+        Remove-Item -LiteralPath $Path -Recurse -Force
+    }
+    catch { Write-Warning "Could not remove temporary setup folder '$Path': $($_.Exception.Message) The next setup will try again." }
+}
+
+function Remove-StaleDeploymentSiblings {
+    param([string]$Target)
+    # Rollbacks are deleted only when the current installation verifies against its own manifest,
+    # because otherwise a rollback may be the only good copy.
+    $intact = Test-MonitorToolsInstallationIntact -Root $Target
+    Remove-MonitorToolsDeploymentSiblings -InstallDirectory $Target -IncludeRollbacks:$intact -Confirm:$false
+    if (-not $intact) {
+        $rollbacks = @(Get-MonitorToolsDeploymentSiblings -InstallDirectory $Target -Kind rollback)
+        if ($rollbacks.Count -gt 0) {
+            Write-Warning "Previous Monitor Tools files were kept because '$Target' does not pass verification: $(($rollbacks | ForEach-Object FullName) -join ', ')"
+        }
+    }
+}
+
+function Remove-DroppedManagedFiles {
+    param([string]$Stage, [string]$PreviousManifestPath, [Collections.Generic.IEnumerable[string]]$CurrentPaths)
+    # Files that an earlier release installed but this release no longer ships would otherwise remain
+    # forever. Remove only paths the previous manifest lists; unlisted user files are never touched.
+    if (-not [IO.File]::Exists($PreviousManifestPath)) { return }
+    try { $previous = [IO.File]::ReadAllText($PreviousManifestPath) | ConvertFrom-Json }
+    catch { Write-Warning "The previous installation manifest could not be read; files it listed were kept."; return }
+    if ([string](Get-MonitorToolsProperty $previous 'product') -ne 'Monitor Tools') { return }
+    $current = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $CurrentPaths) { [void]$current.Add($path.Replace('\', '/').Trim('/')) }
+    $stageRoot = [IO.Path]::GetFullPath($Stage).TrimEnd('\')
+    $stagePrefix = $stageRoot + '\'
+    foreach ($entry in @(Get-MonitorToolsProperty $previous 'files' @())) {
+        $relative = ([string](Get-MonitorToolsProperty $entry 'path' '')).Replace('\', '/').Trim('/')
+        if ([string]::IsNullOrWhiteSpace($relative) -or $current.Contains($relative)) { continue }
+        $candidate = [IO.Path]::GetFullPath((Join-Path $stageRoot $relative))
+        if (-not $candidate.StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to remove unsafe manifest path '$relative'."
+        }
+        if (-not [IO.File]::Exists($candidate)) { continue }
+        [IO.File]::Delete($candidate)
+        $directory = [IO.Path]::GetDirectoryName($candidate)
+        while ($directory.StartsWith($stagePrefix, [StringComparison]::OrdinalIgnoreCase) -and
+            [IO.Directory]::Exists($directory) -and @([IO.Directory]::EnumerateFileSystemEntries($directory)).Count -eq 0) {
+            [IO.Directory]::Delete($directory)
+            $directory = [IO.Path]::GetDirectoryName($directory)
+        }
+    }
 }
 
 $requiredFiles = @(
@@ -103,29 +232,27 @@ foreach ($name in $requiredFiles) {
         throw "Setup is missing '$name'. Extract the entire download before running Setup.cmd."
     }
 }
+. (Join-Path $PSScriptRoot 'MonitorTools.Common.ps1')
 
 $defaultInstallDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Monitor Tools\app'
 if ([string]::IsNullOrWhiteSpace($InstallDirectory)) { $InstallDirectory = $defaultInstallDirectory }
 $InstallDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDirectory)
 $installParent = Split-Path -Parent $InstallDirectory
-$dataDirectory = if ($InstallDirectory.Equals($defaultInstallDirectory, [StringComparison]::OrdinalIgnoreCase)) {
-    Join-Path $installParent 'data'
-}
-else { "$InstallDirectory.data" }
-$configPath = Join-Path $dataDirectory 'monitor-profiles.json'
+$leaf = Split-Path -Leaf $InstallDirectory
 
-. (Join-Path $PSScriptRoot 'MonitorTools.Common.ps1')
-if (Test-Path -LiteralPath (Join-Path $InstallDirectory 'config-path.txt') -PathType Leaf) {
-    try {
-        $existingPointer = Get-MonitorToolsConfigPath -Root $InstallDirectory
-        if (-not [string]::IsNullOrWhiteSpace($existingPointer) -and (Test-Path -LiteralPath $existingPointer -PathType Leaf)) {
-            $configPath = $existingPointer
-            $dataDirectory = Split-Path -Parent $configPath
-        }
-    }
-    catch { }
+# Recover from an interrupted deployment and sweep leftovers before reading the installation.
+$recoveryLock = Enter-DeploymentLock -Path $InstallDirectory -WaitSeconds $DeploymentMutexWaitSeconds
+try {
+    Restore-InterruptedInstallation -Target $InstallDirectory -Parent $installParent -Leaf $leaf
+    Remove-StaleDeploymentSiblings -Target $InstallDirectory
 }
-$legacyConfigPath = Join-Path $InstallDirectory 'monitor-profiles.json'
+finally { Exit-DeploymentLock $recoveryLock }
+
+# One precedence for choosing the profile file, shared with the setup window (Setup.cs mirrors it).
+$configLocation = Resolve-MonitorToolsConfigLocation -InstallDirectory $InstallDirectory -DefaultInstallDirectory $defaultInstallDirectory
+$dataDirectory = $configLocation.DataDirectory
+$configPath = $configLocation.ConfigPath
+$legacyConfigPath = $configLocation.LegacyConfigPath
 $legacyConfigBytes = if (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf) {
     [IO.File]::ReadAllBytes($legacyConfigPath)
 }
@@ -135,20 +262,22 @@ $switchPath = Join-Path $PSScriptRoot 'Switch-MonitorInput.ps1'
 if (Test-Path -LiteralPath $InstallDirectory -PathType Container) {
     $existingItems = @(Get-ChildItem -LiteralPath $InstallDirectory -Force)
     if ($existingItems.Count -gt 0) {
-        $manifestPath = Join-Path $InstallDirectory 'install-manifest.json'
-        $recognized = $false
-        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
-            try { $recognized = ((Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).product -eq 'Monitor Tools') } catch { }
-        }
-        $legacyRecognized = (Test-Path -LiteralPath (Join-Path $InstallDirectory 'Switch-MonitorInput.ps1') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $InstallDirectory 'Install.ps1') -PathType Leaf)
-        if (-not $recognized -and -not $legacyRecognized) {
+        if (-not (Test-RecognizedInstallation -Path $InstallDirectory)) {
             throw "InstallDirectory '$InstallDirectory' is not empty and is not a recognized Monitor Tools installation. Choose a new folder."
         }
         $reparsePoint = Get-ChildItem -LiteralPath $InstallDirectory -Force -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
         if ($null -ne $reparsePoint) { throw "InstallDirectory contains a reparse point and cannot be upgraded safely: $($reparsePoint.FullName)" }
     }
+}
+
+$existingConfigPath = $configLocation.ExistingConfigPath
+$observedConfigPath = $configLocation.ObservedConfigPath
+$observedConfigBytes = if ([IO.File]::Exists($observedConfigPath)) { [IO.File]::ReadAllBytes($observedConfigPath) } else { $null }
+$checkExpectedConfiguration = -not [string]::IsNullOrWhiteSpace($ExpectedConfigurationHash)
+# The caller built its choices from the profiles it read; refuse to replace a newer save.
+if ($checkExpectedConfiguration -and -not (Test-ConfigurationExpectation -Bytes $observedConfigBytes -ExpectedHash $ExpectedConfigurationHash)) {
+    throw $configurationChangedMessage
 }
 
 Write-Host "`nMonitor Tools Setup"
@@ -162,11 +291,6 @@ if (-not $PreserveRegistration) {
     $monitors | Format-Table Index, Position, Description, CurrentInput -AutoSize | Out-Host
 }
 
-$existingConfigPath = if (Test-Path -LiteralPath $configPath -PathType Leaf) { $configPath }
-elseif (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf) { $legacyConfigPath }
-else { $null }
-$observedConfigPath = if ($null -ne $existingConfigPath) { $existingConfigPath } else { $configPath }
-$observedConfigBytes = if ([IO.File]::Exists($observedConfigPath)) { [IO.File]::ReadAllBytes($observedConfigPath) } else { $null }
 $keepProfiles = $false
 if ($Unattended -and [string]::IsNullOrWhiteSpace($ConfigurationFile)) {
     if ($null -eq $existingConfigPath) { throw 'Unattended setup requires ConfigurationFile for a new installation.' }
@@ -200,30 +324,101 @@ $trayAvailable = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'app\MonitorToo
 if ($trayAvailable -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'app\MonitorTools.Worker.exe') -PathType Leaf)) {
     throw 'Setup is missing app\MonitorTools.Worker.exe. Download the complete setup package.'
 }
-$installHotkeys = if ($PreserveRegistration) {
-    ($configJson | ConvertFrom-Json).PSObject.Properties['hotkeys'] -ne $null
-} elseif ($Unattended) { $EnableHotkeys.IsPresent } else {
-    Read-YesNo 'Enable Ctrl+Alt+1 / Ctrl+Alt+2 after testing both directions?'
+$existingHotkeys = @(Get-HotkeyAssignments -Config ($configJson | ConvertFrom-Json))
+$hotkeysAnswered = $null
+if (-not $Unattended -and $existingHotkeys.Count -eq 0 -and $null -ne $existingConfigPath -and -not $keepProfiles) {
+    # New profiles were chosen: offer the saved hotkeys whose profile still exists in the new set.
+    $newProfiles = @((($configJson | ConvertFrom-Json).profiles).PSObject.Properties.Name)
+    $savedConfig = $null
+    try { $savedConfig = [IO.File]::ReadAllText($existingConfigPath) | ConvertFrom-Json } catch { }
+    if ($null -ne $savedConfig) {
+        $existingHotkeys = @(Get-HotkeyAssignments -Config $savedConfig | Where-Object { $newProfiles -contains $_.Name })
+    }
+    if ($existingHotkeys.Count -gt 0) {
+        $hotkeyList = ($existingHotkeys | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
+        if (Read-YesNo "Keep the existing hotkeys ($hotkeyList)?" -Default $true) {
+            $carried = $configJson | ConvertFrom-Json
+            $carriedHotkeys = [pscustomobject]@{}
+            foreach ($entry in $existingHotkeys) { $carriedHotkeys | Add-Member -NotePropertyName $entry.Name -NotePropertyValue $entry.Value }
+            $carried | Add-Member -NotePropertyName hotkeys -NotePropertyValue $carriedHotkeys -Force
+            $configJson = $carried | ConvertTo-Json -Depth 20
+            $hotkeysAnswered = 'Preserve'
+        }
+        else { $existingHotkeys = @(); $hotkeysAnswered = 'Disable' }
+    }
 }
-$existingStartup = $false
-if ($PreserveRegistration -and -not $SkipRegistration) {
-    $existingStartup = $null -ne (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name MonitorTools -ErrorAction SilentlyContinue)
+# Repair never changes hotkeys. Explicit choices passed with a configuration file (the setup window)
+# win. Otherwise existing hotkeys are kept unless the user declines them, and the defaults are added
+# only when no hotkeys exist and the user enables them.
+$hotkeyMode = if ($PreserveRegistration) { 'Preserve' }
+elseif ($null -ne $hotkeysAnswered) { $hotkeysAnswered }
+elseif ($Unattended) {
+    if ($EnableHotkeys) { 'Enable' }
+    elseif (-not [string]::IsNullOrWhiteSpace($ConfigurationFile)) { 'Disable' }
+    else { 'Preserve' }
 }
-$startTray = if ($PreserveRegistration) { $existingStartup } elseif ($Unattended) { $StartAtLogin.IsPresent } elseif ($trayAvailable) {
-    Read-YesNo 'Start Monitor Tools automatically when you sign in?' -Default $true
+elseif ($existingHotkeys.Count -gt 0) {
+    $hotkeyList = ($existingHotkeys | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
+    if (Read-YesNo "Keep the existing hotkeys ($hotkeyList)?" -Default $true) { 'Preserve' } else { 'Disable' }
 }
+elseif (Read-YesNo 'Enable Ctrl+Alt+1 / Ctrl+Alt+2 after testing both directions?') { 'Enable' }
+else { 'Disable' }
+$hotkeysActive = ($hotkeyMode -eq 'Enable') -or ($hotkeyMode -eq 'Preserve' -and $existingHotkeys.Count -gt 0)
+# Without the tray, enabled hotkeys are provided by legacy shortcuts and saved assignments stay untouched.
+$configurationHotkeyMode = if (-not $trayAvailable -and $hotkeyMode -eq 'Enable') { 'Preserve' } else { $hotkeyMode }
+
+# Sign-in startup counts as existing only when it launches this installation's tray.
+$startupCommand = if ($SkipRegistration) { $TestStartupCommand }
+else {
+    $runEntry = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name MonitorTools -ErrorAction SilentlyContinue
+    if ($null -ne $runEntry) { [string]$runEntry.MonitorTools } else { $null }
+}
+$existingStartup = Test-MonitorToolsStartupCommand -Command $startupCommand -Root $InstallDirectory
+$startTray = if ($PreserveRegistration) { $existingStartup }
+elseif ($Unattended) {
+    if ($StartAtLogin) { $true }
+    elseif (-not [string]::IsNullOrWhiteSpace($ConfigurationFile)) { $false }
+    else { $existingStartup }
+}
+elseif ($trayAvailable) { Read-YesNo 'Start Monitor Tools automatically when you sign in?' -Default $true }
 else { $false }
-$configJson = ConvertTo-CurrentConfiguration -Json $configJson -UseHotkeys ($installHotkeys -and $trayAvailable)
+$configJson = ConvertTo-CurrentConfiguration -Json $configJson -HotkeyMode $configurationHotkeyMode
 Test-MonitorToolsConfig -Config ($configJson | ConvertFrom-Json) | Out-Null
 
 if (-not $PreserveRegistration) {
     Write-Host "`nReview profiles (no input changes):"
     $previewPath = [IO.Path]::GetTempFileName()
     try {
-        [IO.File]::WriteAllText($previewPath, $configJson)
+        # Saved settings for a monitor that is asleep or unplugged are kept, but a preview can only
+        # resolve monitors in the inventory read above. Leave those stable IDs out of the preview copy
+        # only; position, index, and 'all' keys are previewed exactly as written.
         $previewConfig = $configJson | ConvertFrom-Json
-        foreach ($profile in @($previewConfig.profiles.PSObject.Properties.Name)) {
-            try { & $switchPath -Profile $profile -ConfigPath $previewPath -WhatIf | Out-Host }
+        $detectedIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($monitor in $monitors) { if ($null -ne $monitor.StableId) { [void]$detectedIds.Add([string]$monitor.StableId) } }
+        $undetected = New-Object System.Collections.Generic.List[string]
+        foreach ($profileProperty in @($previewConfig.profiles.PSObject.Properties)) {
+            foreach ($assignment in @($profileProperty.Value.PSObject.Properties)) {
+                if ($assignment.Name -match '^id-[0-9a-f]{20}$' -and -not $detectedIds.Contains($assignment.Name)) {
+                    $profileProperty.Value.PSObject.Properties.Remove($assignment.Name)
+                    if (-not $undetected.Contains($assignment.Name)) { $undetected.Add($assignment.Name) }
+                }
+            }
+        }
+        if ($undetected.Count -gt 0) {
+            $savedMonitors = Get-MonitorToolsProperty $previewConfig 'monitors'
+            $names = foreach ($id in $undetected) {
+                $label = [string](Get-MonitorToolsProperty (Get-MonitorToolsProperty $savedMonitors $id) 'label' '')
+                if ([string]::IsNullOrWhiteSpace($label)) { $id } else { "$label ($id)" }
+            }
+            Write-Warning "Not currently detected: $($names -join ', '). Their saved settings are kept but were not previewed."
+        }
+        [IO.File]::WriteAllText($previewPath, ($previewConfig | ConvertTo-Json -Depth 20))
+        foreach ($profileProperty in @($previewConfig.profiles.PSObject.Properties)) {
+            if (@($profileProperty.Value.PSObject.Properties).Count -eq 0) {
+                Write-Host "Profile '$($profileProperty.Name)' has no detected monitors and was not previewed."
+                continue
+            }
+            try { & $switchPath -Profile $profileProperty.Name -ConfigPath $previewPath -WhatIf | Out-Host }
             catch { throw "Profile preview failed: $($_.Exception.Message) Installed files have not been changed." }
         }
     }
@@ -231,7 +426,7 @@ if (-not $PreserveRegistration) {
 }
 
 Write-Host 'A preview checks assignments, not physical switching or the return path.'
-Write-Host "Install hotkeys: $installHotkeys"
+Write-Host "Install hotkeys: $hotkeysActive"
 Write-Host "Start at sign-in: $startTray"
 if (-not $Unattended -and -not (Read-YesNo 'Install with these settings?' -Default $true)) {
     Write-Host 'Setup cancelled. Installed files and shortcuts were not changed.'
@@ -239,7 +434,6 @@ if (-not $Unattended -and -not (Read-YesNo 'Install with these settings?' -Defau
 }
 
 [void][IO.Directory]::CreateDirectory($installParent)
-$leaf = Split-Path -Leaf $InstallDirectory
 $stagePath = Join-Path $installParent ('.' + $leaf + '.stage-' + [Guid]::NewGuid().ToString('N'))
 $rollbackPath = Join-Path $installParent ('.' + $leaf + '.rollback-' + [Guid]::NewGuid().ToString('N'))
 Assert-SafeSiblingPath $stagePath $installParent ('.' + $leaf + '.stage-')
@@ -251,14 +445,10 @@ $previousConfig = $null
 $configurationMutex = $null
 $configurationLocked = $false
 $configurationWriteStarted = $false
-$deploymentMutex = [Threading.Mutex]::new($false, (Get-DeploymentMutexName -Path $InstallDirectory))
-$deploymentLocked = $false
-try { $deploymentLocked = $deploymentMutex.WaitOne($DeploymentMutexWaitSeconds * 1000) }
-catch [Threading.AbandonedMutexException] { $deploymentLocked = $true }
-if (-not $deploymentLocked) {
-    $deploymentMutex.Dispose()
-    throw "Another Monitor Tools setup is updating '$InstallDirectory'. Try again after it finishes."
-}
+$trayWasRunning = $false
+$processStopAttempted = $false
+$rollbackFailed = $false
+$deploymentMutex = Enter-DeploymentLock -Path $InstallDirectory -WaitSeconds $DeploymentMutexWaitSeconds
 
 try {
     [void][IO.Directory]::CreateDirectory($stagePath)
@@ -269,8 +459,8 @@ try {
     }
     $managedPaths = New-Object System.Collections.Generic.List[string]
     $files = @($requiredFiles | ForEach-Object { Get-Item -LiteralPath (Join-Path $PSScriptRoot $_) })
-    foreach ($name in @('AGENTS.md', 'TESTING-NOTES.md', 'Export-Diagnostics.ps1', 'monitor-compatibility.json',
-            'Setup.exe', 'docs', 'examples', 'tests', 'app')) {
+    foreach ($name in @('TESTING-NOTES.md', 'Export-Diagnostics.ps1', 'monitor-compatibility.json',
+            'Setup.exe', 'docs', 'examples', 'app')) {
         $optionalPath = Join-Path $PSScriptRoot $name
         if (Test-Path -LiteralPath $optionalPath) {
             if ((Get-Item -LiteralPath $optionalPath) -is [IO.DirectoryInfo]) {
@@ -288,6 +478,7 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $stagePath 'config-path.txt'), [IO.Path]::GetFullPath($configPath))
     $managedPaths.Add('config-path.txt')
+    Remove-DroppedManagedFiles -Stage $stagePath -PreviousManifestPath (Join-Path $stagePath 'install-manifest.json') -CurrentPaths $managedPaths
     $manifestFiles = @($managedPaths | Select-Object -Unique | ForEach-Object {
         $managedFile = Get-Item -LiteralPath (Join-Path $stagePath $_)
         [ordered]@{
@@ -302,7 +493,6 @@ try {
         installedAtUtc = [DateTime]::UtcNow.ToString('o'); files = $manifestFiles
     } | ConvertTo-Json -Depth 5))
 
-    Stop-MonitorToolsProcesses -Root $InstallDirectory
     # Serialize deployment with editor/script saves and reject choices based on stale profiles.
     $configurationHash = [Security.Cryptography.SHA256]::Create()
     try {
@@ -319,12 +509,23 @@ try {
     if (-not $configurationChanged -and $null -ne $observedConfigBytes) {
         $configurationChanged = [Convert]::ToBase64String($observedConfigBytes) -cne [Convert]::ToBase64String($currentConfigBytes)
     }
-    if ($configurationChanged) { throw 'Profiles changed while setup was open. Run setup again to use the latest settings.' }
+    if (-not $configurationChanged -and $checkExpectedConfiguration) {
+        $configurationChanged = -not (Test-ConfigurationExpectation -Bytes $currentConfigBytes -ExpectedHash $ExpectedConfigurationHash)
+    }
+    if ($configurationChanged) { throw $configurationChangedMessage }
+
+    # Every check that can reject the installation has passed; only now stop the running application.
+    # Holding the configuration lock keeps a tray save from landing between the check and the write.
+    $trayWasRunning = Test-MonitorToolsTrayRunning -Root $InstallDirectory
+    $processStopAttempted = $true
+    Stop-MonitorToolsProcesses -Root $InstallDirectory
     $previousConfig = if ([IO.File]::Exists($configPath)) { [IO.File]::ReadAllBytes($configPath) } else { $null }
     if (Test-Path -LiteralPath $InstallDirectory) {
         Move-Item -LiteralPath $InstallDirectory -Destination $rollbackPath
         $oldMoved = $true
     }
+    # Simulates setup being killed between the moves; the next run must restore the rollback.
+    if ($TestInterruptBetweenMoves) { [Environment]::Exit(3) }
     if ($TestFailureBeforeActivation) { throw 'Injected failure before application activation.' }
     Move-Item -LiteralPath $stagePath -Destination $InstallDirectory
     $appActivated = $true
@@ -334,12 +535,12 @@ try {
     $configurationWriteStarted = $true
     Save-MonitorToolsConfig -Config ($configJson | ConvertFrom-Json) -Path $configPath | Out-Null
     if ($null -ne $legacyConfigBytes -and -not $legacyConfigPath.Equals($configPath, [StringComparison]::OrdinalIgnoreCase)) {
-        $legacyBackup = "$configPath.legacy-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')).bak"
+        $legacyBackup = "$configPath.legacy-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)).bak"
         [IO.File]::WriteAllBytes($legacyBackup, $legacyConfigBytes)
         Remove-Item -LiteralPath $legacyConfigPath -Force -ErrorAction SilentlyContinue
     }
 
-    if (-not $SkipRegistration -and $installHotkeys -and -not $trayAvailable) {
+    if (-not $SkipRegistration -and $hotkeysActive -and -not $trayAvailable) {
         & (Join-Path $InstallDirectory 'Install-ProfileHotkeys.ps1') | Out-Host
     }
     elseif (-not $SkipRegistration) {
@@ -386,12 +587,18 @@ try {
 catch {
     $failure = $_
     try {
+        if ($TestRollbackFailure -and $appActivated) {
+            # Simulates a removal that stops part way: the activated installation is left incomplete.
+            Remove-Item -LiteralPath (Join-Path $InstallDirectory 'README.md') -Force
+            throw 'Injected rollback failure.'
+        }
         if ($appActivated -and (Test-Path -LiteralPath $InstallDirectory)) { Remove-Item -LiteralPath $InstallDirectory -Recurse -Force }
         if ($oldMoved -and (Test-Path -LiteralPath $rollbackPath) -and -not (Test-Path -LiteralPath $InstallDirectory)) {
             Move-Item -LiteralPath $rollbackPath -Destination $InstallDirectory
         }
     }
     catch {
+        $rollbackFailed = $true
         throw "Installation failed: $($failure.Exception.Message) Rollback is preserved at '$rollbackPath' because restoration also failed: $($_.Exception.Message)"
     }
     if ($configurationWriteStarted -and $null -ne $previousConfig) {
@@ -403,22 +610,36 @@ catch {
 }
 finally {
     try {
-        foreach ($temporaryPath in @($stagePath)) {
-            if (Test-Path -LiteralPath $temporaryPath) {
-                Assert-SafeSiblingPath $temporaryPath $installParent ('.' + $leaf + '.')
-                Remove-Item -LiteralPath $temporaryPath -Recurse -Force
-            }
+        if (Test-Path -LiteralPath $stagePath) {
+            Remove-DeploymentSibling -Path $stagePath -Parent $installParent -ExpectedPrefix ('.' + $leaf + '.stage-') -InjectFailure:$TestCleanupFailure
         }
         if ($installSucceeded -and (Test-Path -LiteralPath $rollbackPath)) {
-            Assert-SafeSiblingPath $rollbackPath $installParent ('.' + $leaf + '.rollback-')
-            Remove-Item -LiteralPath $rollbackPath -Recurse -Force
+            Remove-DeploymentSibling -Path $rollbackPath -Parent $installParent -ExpectedPrefix ('.' + $leaf + '.rollback-') -InjectFailure:$TestCleanupFailure
         }
     }
     finally {
-        if ($configurationLocked) { $configurationMutex.ReleaseMutex() }
-        if ($null -ne $configurationMutex) { $configurationMutex.Dispose() }
-        if ($deploymentLocked) { $deploymentMutex.ReleaseMutex() }
-        $deploymentMutex.Dispose()
+        try {
+            if ($configurationLocked) { $configurationMutex.ReleaseMutex() }
+            if ($null -ne $configurationMutex) { $configurationMutex.Dispose() }
+            Exit-DeploymentLock $deploymentMutex
+        }
+        finally {
+            # Bring back the tray this setup stopped: the new one after success, the restored one after a
+            # rollback. Never from a half-removed installation, and never with an elevated token.
+            if ($processStopAttempted -and $trayWasRunning) {
+                $elevated = if ($TestElevation -eq 'Elevated') { $true } elseif ($TestElevation -eq 'NotElevated') { $false } else { Test-MonitorToolsElevated }
+                if ($rollbackFailed) {
+                    Write-Warning 'Monitor Tools was not restarted because the previous installation could not be restored. Run setup again.'
+                }
+                elseif ($elevated) {
+                    Write-Warning 'Monitor Tools was not restarted because setup is running as administrator. Start Monitor Tools from the Start menu.'
+                }
+                else {
+                    try { Start-MonitorToolsTray -Root $InstallDirectory }
+                    catch { Write-Warning "Monitor Tools could not be restarted: $($_.Exception.Message) Start it from the Start menu." }
+                }
+            }
+        }
     }
 }
 

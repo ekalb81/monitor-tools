@@ -7,6 +7,8 @@ Run from the repository root on Windows:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Visual.ps1
 # Also included in the complete Windows PowerShell suite:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-AllTests.ps1 -IncludeExecutable
+# Always run the pixel comparison, even if this session's font smoothing differs from the baseline (CI always does):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Visual.ps1 -RequirePixelComparison
 ```
 
 No additional packages are required. The runner compiles its helpers with the Windows .NET Framework compiler, loads the actual `dist/Setup.exe` and `dist/MonitorTools.exe` UI classes, and uses synthetic configuration. Build first so the tests exercise your current code.
@@ -37,10 +39,21 @@ An earlier failing suite can prevent visual rendering from starting; in that cas
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Visual.ps1 -UpdateBaselines
 ```
 
-Review every changed PNG and the HTML report, then commit the intended images in `baselines/classic-96dpi/` with the UI change. Updates are rejected in CI and when layout/interaction assertions fail. Missing images or an unexpected fixture inventory fail the normal test run; baselines are never silently created.
+Review every changed PNG and the HTML report, then commit the intended images in `baselines/classic-96dpi/` with the UI change. Updates are rejected in CI, when layout/interaction assertions fail, and when the session's font smoothing does not match the baseline profile (see below). Missing images or an unexpected fixture inventory fail the normal test run; baselines are never silently created.
 
 ## Rendering profile and tolerances
 
-Snapshots use English text, Segoe UI, classic native controls, logical 96 DPI, and no OS window border. High contrast is rejected. The harness changes no desktop settings. OS/runtime and font-smoothing settings are recorded in `actual/fixtures.json` for diagnosis. Windows image/font updates can still cause differences: inspect the report before accepting a new baseline. Native Windows themes and higher-DPI rendering are outside this baseline profile.
+Snapshots use English text, Segoe UI, classic native controls, logical 96 DPI, no OS window border, and ClearType font smoothing. High contrast is rejected. The harness changes no desktop settings. OS/runtime and font-smoothing settings are recorded in `actual/fixtures.json` for diagnosis. Windows image/font updates can still cause differences: inspect the report before accepting a new baseline. Native Windows themes and higher-DPI rendering are outside this baseline profile.
 
-The comparer permits a per-channel difference of 20 and a symmetric one-pixel neighbor match for text antialiasing. At most 0.1% of pixels may differ overall, and no 32×32 tile may exceed 5%, so small missing labels cannot hide in a large window. Changed dimensions always fail. Magenta pixels mark differences. Self-tests verify tolerated changes, removed content, moved controls, dimension mismatches, and corrupt images on every run.
+### Font smoothing
+
+Text pixels depend on the account's font-smoothing setting, so the baseline profile records it. The baselines were captured with ClearType: their text edges carry colored red/blue subpixel fringes. `baselines/classic-96dpi/manifest.json` stores this as `fontSmoothing: true` and `fontSmoothingType: 2` (1 is standard smoothing, 2 is ClearType; the type is ignored when smoothing is off). The renderer reports the session's values (`SystemInformation.IsFontSmoothingEnabled` and `FontSmoothingType`), and `Test-Visual.ps1` compares them with the manifest and records the result in `report.json` as `pixelComparison.fontSmoothingMatchesBaseline`. The reported state is evidence, not the verdict: in required mode the pixels decide.
+
+When they match, behavior is unchanged: the comparison runs and `pixelComparison.status` is `compared`. When they differ, every layout and interaction assertion and the image-comparer self-tests still run, and the outcome depends on the mode:
+
+- **Required mode** (CI, or `-RequirePixelComparison`) never skips and never fails on the reported difference alone. `GITHUB_ACTIONS` or `CI` counts only when its value is `true` or `1` (case-insensitive), so `CI=false` is not CI. The pixel comparison always runs. If every fixture passes, the suite passes; the difference is recorded in `report.json` (`pixelComparison.note`) and `index.html`, and one `INFO` line says the pixels matched despite it. If a comparison fails and the reported state differs, the failure output leads with a font-smoothing explanation (expected versus actual, and how to fix it) followed by the per-fixture results. If a comparison fails while the settings match, only the per-fixture results appear.
+- **Local default mode** skips only the screenshot comparison. The script prints a warning saying so, `report.json` records `pixelComparison.status` as `skipped` with the reason, `index.html` shows a banner and omits the difference images, and the final line reads `PASS (PIXEL COMPARISON SKIPPED)`. The exit code is success only if every non-pixel assertion passed. A skipped run is not pixel-verified: do not treat it as proof that the UI looks unchanged.
+
+`-UpdateBaselines` refuses to run on a session that does not match the baseline profile, so it cannot write images with the wrong smoothing. The harness never changes the setting; to compare pixels, switch the account to the baseline profile yourself (for example through Windows' ClearType text settings) and rerun.
+
+The comparer permits a per-channel difference of 20 and a symmetric one-pixel neighbor match for text antialiasing. At most 0.1% of pixels may differ overall, and no 32×32 tile may exceed 5%, so small missing labels cannot hide in a large window. Changed dimensions always fail. Magenta pixels mark differences. Self-tests verify tolerated changes, removed content, moved controls, dimension mismatches, and corrupt images on every run, including runs whose pixel comparison is skipped.

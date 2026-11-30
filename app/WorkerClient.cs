@@ -12,6 +12,7 @@ internal interface IWorkerConnection : IDisposable
     Task WriteLineAsync(string line);
     Task<string> ReadLineAsync(int maximumBytes);
     string ErrorText { get; }
+    bool HasExited { get; }
     void Kill();
 }
 
@@ -49,6 +50,8 @@ internal sealed class WorkerClient : IDisposable
     private readonly object gate = new object();
     private readonly Queue<WorkItem> priority = new Queue<WorkItem>();
     private readonly Queue<WorkItem> normal = new Queue<WorkItem>();
+    // Receives the standard-error text of a worker that was found exited while idle and replaced.
+    internal Action<string> IdleExitObserved;
     private IWorkerConnection connection;
     private WorkItem current;
     private WorkItem pendingList;
@@ -205,13 +208,30 @@ internal sealed class WorkerClient : IDisposable
         return await active.ReadLineAsync(MaximumResponseBytes).ConfigureAwait(false);
     }
 
+    // Called before any byte of the current request is written. A worker that exited while
+    // idle never saw this request, so starting a fresh one here is not a replay.
     private IWorkerConnection EnsureConnection(int expectedGeneration)
     {
+        IWorkerConnection exited = null;
         lock (gate)
         {
             if (disposed) throw new ObjectDisposedException("WorkerClient");
             if (connectionGeneration != expectedGeneration) throw new InvalidOperationException("The worker start was canceled.");
-            if (connection != null) return connection;
+            if (connection != null)
+            {
+                bool alive;
+                try { alive = !connection.HasExited; } catch { alive = false; }
+                if (alive) return connection;
+                exited = connection; connection = null;
+            }
+        }
+        if (exited != null)
+        {
+            // The request proceeds on a fresh worker, so report why the old one ended instead of losing it.
+            Action<string> observer = IdleExitObserved;
+            if (observer != null) { try { observer(exited.ErrorText ?? ""); } catch { } }
+            try { exited.Kill(); } catch { }
+            try { exited.Dispose(); } catch { }
         }
         IWorkerConnection candidate = factory.Start(root);
         lock (gate)
@@ -380,6 +400,8 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
     }
 
     public string ErrorText { get { lock (errorGate) { return errors.ToString(); } } }
+
+    public bool HasExited { get { return process.HasExited; } }
 
     public void Kill()
     {

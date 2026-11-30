@@ -14,6 +14,10 @@ The client accepts at most 64 queued requests, limits request frames to 1 MiB an
 
 The client dispatches one request at a time. Profiles take priority over queued maintenance work, and repeated background scans coalesce. The tray keeps only the latest requested profile while another switch is active. A running native call is not interrupted to reorder work. Saving and diagnostics are asynchronous from the UI, although hardware diagnostics share the same queue.
 
+The worker ignores a UTF-8 byte-order mark at the start of a request line. On .NET Framework, `Process.Start` writes one into the redirected input pipe whenever the parent's console input encoding is UTF-8 (console code page 65001, or a windowed parent on a system whose ANSI code page is 65001), before the client's own writer exists. Without that tolerance every first request failed correlation and each replacement worker failed the same way.
+
+Before writing a request, the client checks that a cached idle worker is still running and starts a fresh one if it has exited. Nothing has been sent at that point, so this is not a replay.
+
 Each dispatched request has a timeout. On a timeout, broken pipe, or invalid response, the client terminates the child and cancels waiting commands. A switch whose reply was lost has an **unknown hardware outcome** and is never replayed automatically. A subsequent request creates a new worker. Closing the tray stops the worker; an additional parent-lifetime check handles an orphan blocked in native code. Install and uninstall stop both executables by their exact installed paths before changing files.
 
 ## Hardware and compatibility

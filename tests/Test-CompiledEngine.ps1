@@ -31,7 +31,18 @@ try {
     & $compiler /nologo /target:exe /optimize+ /main:EngineWorkerTests "/out:$executable" `
         /reference:System.Web.Extensions.dll /reference:System.Configuration.dll $sources
     if ($LASTEXITCODE -ne 0) { throw 'Compiled engine test compilation failed.' }
-    & $executable
+
+    # Resolve hex spellings with the script engine's own Resolve-InputCode so the compiled engine is checked against it.
+    $tokens = $null; $parseErrors = $null
+    $scriptAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Switch-MonitorInput.ps1'), [ref]$tokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -ne 0) { throw 'Switch-MonitorInput.ps1 has parse errors.' }
+    $resolver = @($scriptAst.FindAll({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Resolve-InputCode' }, $true))
+    if ($resolver.Count -ne 1) { throw 'Resolve-InputCode was not found in Switch-MonitorInput.ps1.' }
+    . ([scriptblock]::Create($resolver[0].Extent.Text))
+    $pairs = foreach ($spelling in @('0x05', '0X05', '0X1b','0XFF', '0Xa', '0x7')) { '{0}={1}' -f $spelling, (Resolve-InputCode -InputName $spelling) }
+
+    & $executable --script-input-codes ($pairs -join '|')
     if ($LASTEXITCODE -ne 0) { throw "Compiled engine tests failed with exit code $LASTEXITCODE." }
 }
 finally {

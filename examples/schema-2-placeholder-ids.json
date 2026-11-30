@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 2,
+  "computers": {
+    "this-pc": "Desk PC",
+    "other-pc": "Work laptop"
+  },
+  "monitors": {
+    "id-0123456789abcdef0123": {
+      "label": "Left monitor (placeholder ID)",
+      "identityStatus": "edid-serial",
+      "calibration": { "status": "untested" }
+    },
+    "id-fedcba9876543210fedc": {
+      "label": "Right monitor (placeholder ID)",
+      "identityStatus": "edid-serial",
+      "calibration": { "status": "untested" }
+    },
+    "id-00112233445566778899": {
+      "label": "Side monitor (placeholder ID)",
+      "identityStatus": "connection-fallback",
+      "calibration": { "status": "untested" }
+    }
+  },
+  "profiles": {
+    "this-pc": {
+      "id-0123456789abcdef0123": "displayport1",
+      "id-fedcba9876543210fedc": "displayport1",
+      "id-00112233445566778899": "hdmi1"
+    },
+    "other-pc": {
+      "id-0123456789abcdef0123": "hdmi1",
+      "id-fedcba9876543210fedc": "hdmi1",
+      "id-00112233445566778899": "hdmi2"
+    },
+    "right-to-laptop": {
+      "id-fedcba9876543210fedc": "hdmi1"
+    },
+    "evening": {
+      "id-0123456789abcdef0123": { "input": "displayport1", "brightness": 30, "volume": 20 },
+      "id-fedcba9876543210fedc": { "brightness": 30 }
+    }
+  },
+  "hotkeys": {
+    "this-pc": "Ctrl+Alt+1",
+    "other-pc": "Ctrl+Alt+2",
+    "evening": "Ctrl+Alt+3"
+  }
+}

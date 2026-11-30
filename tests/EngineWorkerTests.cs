@@ -330,12 +330,33 @@ internal static class EngineWorkerTests
         Assert((bool)response["Success"] && backend.Writes.Count == 1, "A selected-monitor retry must ignore unrelated missing targets.");
     }
 
-    internal static int Main()
+    // Each pair is "spelling=code", where code is what Switch-MonitorInput.ps1 resolves for that spelling.
+    private static void HexInputSpellingsMatchScriptEngine(IEnumerable<string> pairs)
+    {
+        foreach (string pair in pairs)
+        {
+            int split = pair.LastIndexOf('=');
+            string spelling = pair.Substring(0, split);
+            uint expected = UInt32.Parse(pair.Substring(split + 1), CultureInfo.InvariantCulture);
+            WorkerConfiguration.Validate(Json.Deserialize<Dictionary<string, object>>(
+                "{\"profiles\":{\"other-pc\":{\"id-hex\":" + Json.Serialize(spelling) + "}}}"));
+            FakeBackend backend = new FakeBackend();
+            backend.Monitors.Add(Monitor(1, "id-hex", 0));
+            Dictionary<string, object> response = ProfileResponse(new MonitorEngine(backend, delegate(int ignored) { }),
+                Config("{\"id-hex\":" + Json.Serialize(spelling) + "}"), null);
+            Assert((bool)response["Success"] && backend.Writes.Count == 1 && backend.Writes[0].Code == 0x60 && backend.Writes[0].Value == expected,
+                "Input '" + spelling + "' must resolve to " + expected + " in both engines. " + Convert.ToString(response["Error"]));
+        }
+    }
+
+    internal static int Main(string[] args)
     {
         testRoot = Path.Combine(Path.GetTempPath(), "monitor-tools-compiled-engine-" + Guid.NewGuid().ToString("N"));
         try
         {
             Directory.CreateDirectory(testRoot);
+            HexInputSpellingsMatchScriptEngine(new[] { "0x05=5", "0X05=5", "0X1b=27", "0XFF=255", "0Xa=10" });
+            if (args.Length == 2 && args[0] == "--script-input-codes") HexInputSpellingsMatchScriptEngine(args[1].Split('|'));
             StableIdentityAndRawInputArePreserved();
             LightweightListAvoidsOptionalReads();
             TransientWritesRetryWithBounds();

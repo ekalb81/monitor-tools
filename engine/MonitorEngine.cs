@@ -521,7 +521,7 @@ namespace MonitorTools.Engine
 
         private static byte ResolveInputCode(string inputName)
         {
-            Match hex = Regex.Match(inputName ?? "", "^\\s*0x([0-9a-fA-F]{1,2})\\s*$");
+            Match hex = Regex.Match(inputName ?? "", "^\\s*0[xX]([0-9a-fA-F]{1,2})\\s*$");
             if (hex.Success) return Byte.Parse(hex.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
             Match number = Regex.Match(inputName ?? "", "^\\s*(\\d{1,3})\\s*$");
             if (number.Success)

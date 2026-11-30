@@ -42,7 +42,7 @@ internal static class Program
             }
             foreach (string required in new[] { "Install.ps1", "Run-Profile.ps1", "Switch-MonitorInput.ps1", "Detect-Monitors.ps1", "README.md",
                 "MonitorTools.Common.ps1", "Export-Diagnostics.ps1", "Repair.ps1", "Uninstall.ps1", "VERSION", "monitor-compatibility.json",
-                Path.Combine("app", "MonitorTools.exe"), Path.Combine("app", "MonitorTools.Worker.exe"), Path.Combine("app", "Invoke-TrayCommand.ps1") })
+                Path.Combine("app", "MonitorTools.exe"), Path.Combine("app", "MonitorTools.Worker.exe") })
                 if (!File.Exists(Path.Combine(staging, required))) throw new InvalidDataException("Missing " + required);
             if (verify) return 0;
             File.Copy(Assembly.GetExecutingAssembly().Location, Path.Combine(staging, "Setup.exe"), true);
@@ -151,6 +151,15 @@ internal sealed class SetupWindow : Form
     private readonly Button openFolder = new Button();
     private Dictionary<string, object> existing;
     private string existingConfigPath;
+    // SHA-256 of the exact profile bytes read at detection ("absent" when no file existed), so the
+    // installer can refuse to overwrite a save made from the tray while this window was open.
+    private string existingConfigHash;
+    internal const string AbsentConfigurationHash = "absent";
+    private const int ConfigurationReadAttempts = 10;
+    private static readonly Regex StableIdPattern = new Regex("^id-[0-9a-f]{20}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // Saved monitor IDs explicitly moved onto a detected display in this session; never carried forward.
+    private readonly HashSet<string> reboundIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private int preservedUndetectedCount;
     private string profileCalibrationStatus = "untested";
     private string profileCalibrationVerifiedAt;
     private bool busy, finished;
@@ -257,11 +266,33 @@ internal sealed class SetupWindow : Form
 
     private string ResolveExistingConfig()
     {
-        string pointer = Path.Combine(destination, "config-path.txt");
-        if (File.Exists(pointer)) { string value = File.ReadAllText(pointer).Trim(); if (value.Length > 0) return Path.IsPathRooted(value) ? value : Path.GetFullPath(Path.Combine(destination, value)); }
-        string legacy = Path.Combine(destination, "monitor-profiles.json");
+        return ResolveExistingConfig(destination, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Monitor Tools", "app"));
+    }
+
+    // Mirrors Resolve-MonitorToolsConfigLocation in MonitorTools.Common.ps1 exactly (Install.ps1 uses it):
+    // an absolute pointer naming an existing file, else the data file; if that file is missing, the
+    // legacy file in the application folder; otherwise the data file path.
+    internal static string ResolveExistingConfig(string installDirectory, string defaultInstallDirectory)
+    {
+        string install = Path.GetFullPath(installDirectory).TrimEnd(Path.DirectorySeparatorChar);
+        string defaultInstall = Path.GetFullPath(defaultInstallDirectory).TrimEnd(Path.DirectorySeparatorChar);
+        string dataDirectory = String.Equals(install, defaultInstall, StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(Path.GetDirectoryName(install), "data") : install + ".data";
+        string configPath = Path.Combine(dataDirectory, "monitor-profiles.json");
+        string pointer = Path.Combine(install, "config-path.txt");
+        if (File.Exists(pointer))
+        {
+            try
+            {
+                string value = File.ReadAllText(pointer).Trim();
+                if (Path.IsPathRooted(value)) { string pointed = Path.GetFullPath(value); if (File.Exists(pointed)) configPath = pointed; }
+            }
+            catch (Exception) { }
+        }
+        string legacy = Path.Combine(install, "monitor-profiles.json");
+        if (File.Exists(configPath)) return configPath;
         if (File.Exists(legacy)) return legacy;
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Monitor Tools", "data", "monitor-profiles.json");
+        return configPath;
     }
 
     private async Task Detect()
@@ -271,12 +302,18 @@ internal sealed class SetupWindow : Form
         {
             string result = await Task.Run(delegate { return RunScript("Detect-Monitors.ps1", ""); });
             List<Dictionary<string, object>> monitors = json.Deserialize<List<Dictionary<string, object>>>(result);
-            existingConfigPath = ResolveExistingConfig(); existing = null; bool invalidExisting = false;
-            if (File.Exists(existingConfigPath))
+            existingConfigPath = ResolveExistingConfig(); existing = null; existingConfigHash = null; reboundIds.Clear(); bool invalidExisting = false;
+            // A file that exists but cannot be read stops here (ConfigurationReadException): setup never
+            // starts from scratch over profiles it could not see. A file that reads but does not parse
+            // still has its hash recorded, so the installer's stale-window check applies.
+            string snapshotPath = existingConfigPath; string[] snapshotText = new string[1];
+            existingConfigHash = await Task.Run(delegate { string text; string hash = ReadConfigurationSnapshot(snapshotPath, out text); snapshotText[0] = text; return hash; });
+            string existingText = snapshotText[0];
+            if (existingText != null)
             {
                 try
                 {
-                    existing = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(existingConfigPath));
+                    existing = json.Deserialize<Dictionary<string, object>>(existingText);
                     object schema; if (existing != null && existing.TryGetValue("schemaVersion", out schema) && Convert.ToInt32(schema) > 2) throw new InvalidDataException("This configuration was created by a newer Monitor Tools version.");
                 }
                 catch (InvalidDataException) { throw; }
@@ -295,10 +332,43 @@ internal sealed class SetupWindow : Form
         }
         catch (Exception error)
         {
-            ResetTable(); status.Text = "Could not detect monitors. Check connections and DDC/CI settings, then refresh.";
-            MessageBox.Show(this, error.Message, "Monitor detection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ResetTable(); existing = null; existingConfigHash = null;
+            status.Text = error is ConfigurationReadException
+                ? "Saved profiles could not be read, so setup cannot continue. Close anything using the file, then choose Refresh monitors."
+                : "Could not detect monitors. Check connections and DDC/CI settings, then refresh.";
+            // Preview windows (rendering and headless tests) never show modal dialogs.
+            if (!preview) MessageBox.Show(this, error.Message, "Monitor detection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally { SetBusy(false); }
+    }
+
+    // Reads the profile file once and hashes exactly those bytes. Returns "absent" when there is no file.
+    internal static string ReadConfigurationSnapshot(string path, out string text)
+    {
+        text = null;
+        byte[] bytes = null;
+        for (int attempt = 1; bytes == null; attempt++)
+        {
+            // A short bounded retry rides out a save in progress (for example from the tray).
+            try { bytes = File.ReadAllBytes(path); }
+            catch (FileNotFoundException) { return AbsentConfigurationHash; }
+            catch (DirectoryNotFoundException) { return AbsentConfigurationHash; }
+            catch (IOException error) { if (attempt >= ConfigurationReadAttempts) throw new ConfigurationReadException(path, error); }
+            catch (UnauthorizedAccessException error) { if (attempt >= ConfigurationReadAttempts) throw new ConfigurationReadException(path, error); }
+            if (bytes == null) System.Threading.Thread.Sleep(100);
+        }
+        using (System.Security.Cryptography.SHA256 algorithm = System.Security.Cryptography.SHA256.Create())
+        {
+            string hash = BitConverter.ToString(algorithm.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            using (StreamReader reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true)) text = reader.ReadToEnd();
+            return hash;
+        }
+    }
+
+    private string BuildInstallArguments(string configPath)
+    {
+        return "-Unattended -ConfigurationFile " + Quote(configPath) + " -InstallDirectory " + Quote(destination) + (hotkeys.Checked ? " -EnableHotkeys" : "") + (startAtLogin.Checked ? " -StartAtLogin" : "")
+            + (existingConfigHash != null ? " -ExpectedConfigurationHash " + Quote(existingConfigHash) : "");
     }
 
     private static Dictionary<string, object> Map(object value) { return value as Dictionary<string, object>; }
@@ -457,6 +527,7 @@ internal sealed class SetupWindow : Form
 
     private void RemapSavedMonitor(string oldId, string newId)
     {
+        reboundIds.Add(oldId);
         object value; Dictionary<string, object> monitors, profiles;
         if (existing.TryGetValue("monitors", out value) && (monitors = Map(value)) != null && monitors.ContainsKey(oldId))
         {
@@ -511,7 +582,8 @@ internal sealed class SetupWindow : Form
         string temporary = Path.Combine(staging, "full-profile-test-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
-            File.WriteAllText(temporary, json.Serialize(BuildConfiguration()), new UTF8Encoding(false));
+            // The physical test covers only the displays that are present now.
+            File.WriteAllText(temporary, json.Serialize(BuildConfigurationCore(false)), new UTF8Encoding(false));
             SetBusy(true); status.Text = "Testing all displays together. Wait for the automatic return...";
             string arguments = "-TestProfile other-pc -ReturnProfile this-pc -ConfigPath " + Quote(temporary) + " -ReturnAfterSeconds 5 -PassThru";
             await Task.Run(delegate { RunScript("Switch-MonitorInput.ps1", arguments); });
@@ -553,7 +625,9 @@ internal sealed class SetupWindow : Form
         return updated;
     }
 
-    private Dictionary<string, object> BuildConfiguration()
+    private Dictionary<string, object> BuildConfiguration() { return BuildConfigurationCore(true); }
+
+    private Dictionary<string, object> BuildConfigurationCore(bool keepUndetected)
     {
         Dictionary<string, object> result = existing == null ? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase) : json.Deserialize<Dictionary<string, object>>(json.Serialize(existing));
         result["schemaVersion"] = 2; result["computers"] = new Dictionary<string, object> { { "this-pc", thisName.Text.Trim() }, { "other-pc", otherName.Text.Trim() } };
@@ -577,14 +651,36 @@ internal sealed class SetupWindow : Form
             monitor["calibration"] = new Dictionary<string, object> { { "status", row.CalibrationStatus }, { "thisInput", thisInput }, { "otherInput", otherInput }, { "verifiedAt", row.VerifiedAt } };
             monitors[row.StableId] = monitor;
         }
+        // A saved monitor that is asleep or disconnected keeps its inputs and scene values. Only stable-ID
+        // keys are carried: positions and indexes are recomputed from the displays present, so a kept
+        // "center" could later name a display that already has its own entry. Detected IDs were rebuilt
+        // above, and an ID explicitly rebound to a detected display in this session must not come back.
+        HashSet<string> detectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (MonitorRow row in rows) detectedKeys.Add(row.StableId);
+        HashSet<string> preserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (keepUndetected)
+        {
+            foreach (KeyValuePair<Dictionary<string, object>, Dictionary<string, object>> pair in new[] {
+                new KeyValuePair<Dictionary<string, object>, Dictionary<string, object>>(oldThis, thisProfile),
+                new KeyValuePair<Dictionary<string, object>, Dictionary<string, object>>(oldOther, otherProfile) })
+            {
+                if (pair.Key == null) continue;
+                foreach (KeyValuePair<string, object> assignment in pair.Key)
+                {
+                    if (!StableIdPattern.IsMatch(assignment.Key) || detectedKeys.Contains(assignment.Key) || reboundIds.Contains(assignment.Key) || pair.Value.ContainsKey(assignment.Key)) continue;
+                    pair.Value[assignment.Key] = assignment.Value; preserved.Add(assignment.Key);
+                }
+            }
+        }
+        preservedUndetectedCount = preserved.Count;
         profiles["this-pc"] = thisProfile; profiles["other-pc"] = otherProfile; result["profiles"] = profiles; result["monitors"] = monitors;
         Dictionary<string, object> configuredHotkeys = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         if (result.TryGetValue("hotkeys", out value) && Map(value) != null)
             foreach (KeyValuePair<string, object> pair in Map(value)) configuredHotkeys[pair.Key] = pair.Value;
         if (hotkeys.Checked)
         {
-            if (!configuredHotkeys.ContainsKey("this-pc")) configuredHotkeys["this-pc"] = "Ctrl+Alt+1";
-            if (!configuredHotkeys.ContainsKey("other-pc")) configuredHotkeys["other-pc"] = "Ctrl+Alt+2";
+            // Defaults are offered only when no hotkeys exist; an existing set is never added to.
+            if (configuredHotkeys.Count == 0) { configuredHotkeys["this-pc"] = "Ctrl+Alt+1"; configuredHotkeys["other-pc"] = "Ctrl+Alt+2"; }
         }
         else configuredHotkeys.Clear();
         result["hotkeys"] = configuredHotkeys;
@@ -595,6 +691,12 @@ internal sealed class SetupWindow : Form
         return result;
     }
 
+    internal static string PreservedUndetectedMessage(int count)
+    {
+        if (count <= 0) return "";
+        return count == 1 ? " 1 saved monitor that was not detected kept its saved settings." : " " + count + " saved monitors that were not detected kept their saved settings.";
+    }
+
     private async Task Install()
     {
         try
@@ -603,10 +705,10 @@ internal sealed class SetupWindow : Form
             Dictionary<string, object> configuration = BuildConfiguration(); string configPath = Path.Combine(staging, "chosen-profiles.json");
             File.WriteAllText(configPath, json.Serialize(configuration), new UTF8Encoding(false));
             SetBusy(true); status.Text = "Validating profiles and installing...";
-            string arguments = "-Unattended -ConfigurationFile " + Quote(configPath) + " -InstallDirectory " + Quote(destination) + (hotkeys.Checked ? " -EnableHotkeys" : "") + (startAtLogin.Checked ? " -StartAtLogin" : "");
+            string arguments = BuildInstallArguments(configPath);
             await Task.Run(delegate { RunScript("Install.ps1", arguments); });
             string tray = Path.Combine(destination, "app", "MonitorTools.exe"); if (File.Exists(tray)) Process.Start(new ProcessStartInfo(tray) { UseShellExecute = true, WorkingDirectory = destination });
-            finished = true; status.Text = "Installed successfully. Use the Monitor Tools tray icon for profiles, individual screens, hotkeys, and diagnostics."; openFolder.Visible = true; install.Text = "Finish";
+            finished = true; status.Text = "Installed successfully. Use the Monitor Tools tray icon for profiles, individual screens, hotkeys, and diagnostics." + PreservedUndetectedMessage(preservedUndetectedCount); openFolder.Visible = true; install.Text = "Finish";
         }
         catch (Exception error)
         {
@@ -629,4 +731,10 @@ internal sealed class SetupWindow : Form
             { "CandidateInputs", new Dictionary<string, object> { { "HDMI (tested G60SD variant)", "0x05" }, { "DisplayPort 1", "0x0F" } } },
             { "MonitorLeft", left }, { "MonitorTop", top }, { "MonitorRight", right }, { "MonitorBottom", bottom } };
     }
+}
+
+internal sealed class ConfigurationReadException : IOException
+{
+    internal ConfigurationReadException(string path, Exception inner)
+        : base("Saved profiles at '" + path + "' exist but could not be read (" + inner.Message + "). Nothing was changed. Close anything using the file, then choose Refresh monitors.", inner) { }
 }

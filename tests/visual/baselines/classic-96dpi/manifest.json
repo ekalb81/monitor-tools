@@ -1,14 +1,17 @@
 ﻿{
-    "renderProfile":  "classic-96dpi",
-    "fixtures":  [
-                     "setup-default",
-                     "setup-verified",
-                     "setup-failure",
-                     "setup-busy",
-                     "setup-compact",
-                     "setup-scroll",
-                     "editor-default",
-                     "editor-compact",
-                     "editor-edited"
-                 ]
+  "renderProfile": "classic-96dpi",
+  "fontSmoothing": true,
+  "fontSmoothingType": 2,
+  "fontSmoothingName": "ClearType",
+  "fixtures": [
+    "setup-default",
+    "setup-verified",
+    "setup-failure",
+    "setup-busy",
+    "setup-compact",
+    "setup-scroll",
+    "editor-default",
+    "editor-compact",
+    "editor-edited"
+  ]
 }

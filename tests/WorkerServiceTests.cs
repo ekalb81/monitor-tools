@@ -60,6 +60,17 @@ internal static class WorkerServiceTests
             Assert(WorkerProgram.ReadRequest(new StringReader("")) == null, "EOF closes worker");
             Throws(delegate { WorkerProgram.ReadRequest(new StringReader("partial")); }, "Truncated frame fails");
             Throws(delegate { WorkerProgram.ReadRequest(new StringReader(new string('x', 1024 * 1024 + 1))); }, "Oversized frame bounded");
+            Assert(WorkerProgram.ReadRequest(new StringReader((char)0xFEFF + "{\"id\":1}\n")) == "{\"id\":1}", "BOM-prefixed first frame is stripped");
+            // Same decoding as the worker's Console.In: UTF-8 without BOM detection, so EF BB BF arrives as U+FEFF.
+            byte[] framed = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(Encoding.UTF8.GetBytes("{\"id\":\"b\",\"action\":\"ping\"}\n{\"id\":\"c\"}\n")).ToArray();
+            using (var reader = new StreamReader(new MemoryStream(framed), new UTF8Encoding(false), false))
+            {
+                string first = WorkerProgram.ReadRequest(reader);
+                Assert(first == "{\"id\":\"b\",\"action\":\"ping\"}", "BOM bytes before the first frame are ignored");
+                Assert((string)Object(service.Handle(first))["id"] == "b", "BOM-prefixed request keeps its correlation ID");
+                Assert(WorkerProgram.ReadRequest(reader) == "{\"id\":\"c\"}", "Frames after a BOM are unchanged");
+            }
+            TestBackupPruning(root);
 
             var privateDocument = Object("{\"monitors\":[{\"StableId\":\"id-0123456789abcdefabcd\",\"Serial\":\"SERIAL-$SECRET\",\"Topology\":{\"AdapterPath\":\"GPU-SECRET\",\"MonitorPath\":\"DISPLAY-SECRET\"}}],\"profiles\":{\"work\":{\"id-0123456789abcdefabcd\":\"0x05\"}},\"Error\":\"serial-$secret gpu-secret display-secret c:/private/profile$.json machine$name\"}");
             var protector = new DiagnosticProtector(new[] { "C:/Private/Profile$.json", "MACHINE$NAME" });
@@ -97,10 +108,58 @@ internal static class WorkerServiceTests
         }
     }
 
+    private static void TestBackupPruning(string root)
+    {
+        string directory = Path.Combine(root, "prune"); Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, "profiles.json");
+        var config = Object("{\"schemaVersion\":2,\"profiles\":{\"work\":{\"left\":\"0x05\"}}}");
+        WorkerConfiguration.Save(config, path);
+        var fakes = new List<string>();
+        for (int i = 0; i < 25; i++)
+        {
+            string fake = Path.Combine(directory, "profiles.json.20200101-0000" + i.ToString("00") + "-" + Guid.NewGuid().ToString("N") + ".bak");
+            File.WriteAllText(fake, "old " + i); fakes.Add(fake);
+        }
+        string[] unrelated = {
+            Path.Combine(directory, "profiles.json.legacy-20200101-000000.bak"),
+            Path.Combine(directory, "profiles.json.manual.bak"),
+            Path.Combine(directory, "other.json.20190101-000000-" + Guid.NewGuid().ToString("N") + ".bak"),
+            Path.Combine(directory, "profiles.json.20190101-000000-" + Guid.NewGuid().ToString("N") + ".bak.txt"),
+            Path.Combine(directory, "xprofiles.json.20190101-000000-" + Guid.NewGuid().ToString("N") + ".bak")
+        };
+        foreach (string file in unrelated) File.WriteAllText(file, "keep");
+        Func<string[]> owned = delegate {
+            return Directory.GetFiles(directory).Where(f => System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(f),
+                @"^profiles\.json\.\d{8}-\d{6}-[0-9a-f]{32}\.bak$")).ToArray();
+        };
+
+        // A locked old backup cannot be deleted; the save must still succeed and other pruning must continue.
+        var changed = Object("{\"schemaVersion\":2,\"profiles\":{\"work\":{\"left\":\"hdmi1\"}}}");
+        using (new FileStream(fakes[0], FileMode.Open, FileAccess.Read, FileShare.None))
+            WorkerConfiguration.Save(changed, path);
+        Assert(File.ReadAllText(path).Contains("hdmi1"), "Pruning failure never fails the save");
+        Assert(owned().Length == 21 && File.Exists(fakes[0]), "Locked backup survives while the newest 20 others are kept");
+        for (int i = 1; i <= 5; i++) Assert(!File.Exists(fakes[i]), "Oldest owned backups are pruned");
+        for (int i = 6; i < 25; i++) Assert(File.Exists(fakes[i]), "Newest owned backups are kept");
+
+        WorkerConfiguration.Save(config, path);
+        string[] remaining = owned();
+        Assert(remaining.Length == 20, "Save keeps exactly the newest 20 owned backups");
+        Assert(!File.Exists(fakes[0]) && !File.Exists(fakes[6]) && File.Exists(fakes[7]), "Pruning orders backups by name, newest first");
+        Assert(remaining.Count(f => !fakes.Contains(f)) == 2, "Real backups from both saves are retained");
+        foreach (string file in unrelated) Assert(File.Exists(file), "Pruning never touches unrelated backups: " + Path.GetFileName(file));
+    }
+
     private static void TestProcess(string root, string worker)
     {
         string app = Path.Combine(root, "app"); Directory.CreateDirectory(app);
         string copied = Path.Combine(app, "MonitorTools.Worker.exe"); File.Copy(worker, copied);
+        RunWorkerProcess(copied, false);
+        RunWorkerProcess(copied, true);
+    }
+
+    private static void RunWorkerProcess(string copied, bool byteOrderMark)
+    {
         using (var parent = Process.GetCurrentProcess())
         using (var process = new Process())
         {
@@ -112,6 +171,12 @@ internal static class WorkerServiceTests
             {
                 process.Start();
                 var errors = process.StandardError.ReadToEndAsync();
+                if (byteOrderMark)
+                {
+                    // A parent with a UTF-8 console input encoding emits this preamble before any request.
+                    process.StandardInput.BaseStream.Write(new byte[] { 0xEF, 0xBB, 0xBF }, 0, 3);
+                    process.StandardInput.BaseStream.Flush();
+                }
                 int initialId = 0;
                 for (int i = 0; i < 3; i++)
                 {
@@ -119,7 +184,7 @@ internal static class WorkerServiceTests
                     var read = process.StandardOutput.ReadLineAsync();
                     Assert(read.Wait(5000), "Worker responds within bound");
                     var response = Object(read.Result);
-                    Assert((bool)response["success"] && (string)response["id"] == i.ToString(), "Real stdio correlation");
+                    Assert((bool)response["success"] && (string)response["id"] == i.ToString(), "Real stdio correlation" + (byteOrderMark ? " after a UTF-8 BOM" : ""));
                     int pid = Convert.ToInt32(Object((string)response["payload"])["processId"]);
                     if (i == 0) initialId = pid;
                     Assert(initialId == pid, "Worker persists across requests");

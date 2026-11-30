@@ -111,8 +111,270 @@ function Invoke-EditorLegacyTargets {
     finally { $editor.Dispose() }
 }
 
+# Runs the same validation as the Save button without its modal MessageBox. Returns @{ Error = <message or $null>; Result = <config or $null> }.
+function Test-EditorBuild {
+    param($Editor)
+    $method = $Editor.GetType().GetMethod('TryBuildResult', (Get-Flags))
+    $arguments = [object[]]@($null)
+    $message = $method.Invoke($Editor, $arguments)
+    return @{ Error = $message; Result = $arguments[0] }
+}
+
+function Add-EditorRow {
+    param($Editor, [string]$Profile, [string]$Monitor = '', [string]$Port = '', [string]$Brightness = '', [string]$Volume = '', [string]$Hotkey = '')
+    [void](Get-EditorGrid $Editor).Rows.Add([object[]]@($Profile, $Monitor, $Port, $Brightness, $Volume, $Hotkey))
+}
+
+function Get-EditorRow {
+    param($Editor, [string]$Profile, [string]$Monitor)
+    foreach ($row in (Get-EditorGrid $Editor).Rows) {
+        if (-not $row.IsNewRow -and [string]$row.Cells[0].Value -eq $Profile -and [string]$row.Cells[1].Value -eq $Monitor) { return $row }
+    }
+    throw "No grid row for profile '$Profile' on '$Monitor'."
+}
+
+function Assert-Refused {
+    param($Editor, [string[]]$Contains, [string]$Message)
+    $outcome = Test-EditorBuild $Editor
+    Assert-True ($null -ne $outcome.Error) "$Message -- the save was accepted."
+    Assert-True ($null -eq $outcome.Result) "$Message -- a refused save must not produce a result."
+    foreach ($fragment in $Contains) {
+        Assert-True ($outcome.Error.Contains($fragment)) "$Message -- message '$($outcome.Error)' does not mention '$fragment'."
+    }
+}
+
+function Assert-Accepted {
+    param($Editor, [string]$Message)
+    $outcome = Test-EditorBuild $Editor
+    Assert-True ($null -eq $outcome.Error) "$Message -- refused with '$($outcome.Error)'."
+    return [Collections.Generic.Dictionary[string, object]]$outcome.Result
+}
+
+$script:DeskLabels = @{ 'id-a' = 'Left'; 'id-b' = 'Right' }
+function New-DeskEditor {
+    param([string]$ProfileCalibration = '{"status":"verified","thisProfile":"this-pc","testProfile":"other-pc","verifiedAt":"2026-01-01T00:00:00Z"}', [string]$ExtraProfiles = '')
+    $json = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left"},"id-b":{"label":"Right"}},"profiles":{"this-pc":{"id-a":"displayport1","id-b":"displayport2"},"other-pc":{"id-a":"hdmi1","id-b":"hdmi2"},"extra":{"id-a":{"input":"hdmi1","brightness":30}}' + $ExtraProfiles + '},"hotkeys":{"this-pc":"Ctrl+Alt+1","other-pc":"Ctrl+Alt+2","extra":"Ctrl+Alt+3"},"profileCalibration":' + $ProfileCalibration + '}'
+    return New-Editor $json $script:DeskLabels
+}
+
+function Invoke-EditorBlankName {
+    $editor = New-DeskEditor
+    try {
+        Add-EditorRow $editor -Profile '' -Monitor 'Left' -Port 'hdmi1'
+        Assert-Refused $editor @('Row ', 'profile name') 'A blank profile name with other cells filled'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        Add-EditorRow $editor -Profile '' -Hotkey 'Ctrl+Alt+9'
+        Assert-Refused $editor @('profile name') 'A blank profile name with only a hotkey'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        Add-EditorRow $editor
+        [void](Assert-Accepted $editor 'A completely blank row is ignored')
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorMissingMonitor {
+    $editor = New-DeskEditor
+    try {
+        Add-EditorRow $editor -Profile 'extra' -Port 'hdmi2'
+        Assert-Refused $editor @('Row ', "'extra'", 'no monitor') 'Input without a monitor'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        Add-EditorRow $editor -Profile 'extra' -Brightness '10'
+        Assert-Refused $editor @('no monitor') 'Brightness without a monitor'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        # A monitor with all three values blank is the documented "leave unchanged" case and is skipped silently.
+        Add-EditorRow $editor -Profile 'extra' -Monitor 'Right'
+        $result = Assert-Accepted $editor 'A monitor with blank values is skipped'
+        Assert-Equal (Get-Map (Get-Map $result 'profiles') 'extra').Count 1 'The unchanged monitor must not become an assignment'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorEmptyProfile {
+    $editor = New-DeskEditor
+    try {
+        Add-EditorRow $editor -Profile 'solo'
+        Assert-Refused $editor @("'solo'", 'no monitor assignments') 'A profile that has only a name'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        # Rows that name a monitor but leave every value blank mean "leave every monitor unchanged": a valid, empty profile.
+        Add-EditorRow $editor -Profile 'quiet' -Monitor 'Left'
+        Add-EditorRow $editor -Profile 'quiet' -Monitor 'Right'
+        $result = Assert-Accepted $editor 'A profile made only of unchanged monitor rows'
+        $quiet = Get-Map (Get-Map $result 'profiles') 'quiet'
+        Assert-Equal $quiet.Count 0 'The unchanged-only profile saves with no assignments'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorExistingEmptyProfile {
+    # Both validators accept an empty profile and older builds could save one, so it must round-trip.
+    $withMonitors = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left"}},"profiles":{"this-pc":{},"work":{"id-a":"hdmi1"}},"hotkeys":{}}'
+    $editor = New-Editor $withMonitors @{ 'id-a' = 'Left' }
+    try {
+        (Get-EditorRow $editor 'work' 'Left').Cells[2].Value = 'displayport1'
+        $result = Assert-Accepted $editor 'Editing another profile next to an existing empty one'
+        $profiles = Get-Map $result 'profiles'
+        Assert-Equal (Get-Map $profiles 'this-pc').Count 0 'The existing empty profile stays empty'
+        Assert-Equal ([string]$profiles['work']['id-a']) 'displayport1' 'The edited profile is saved'
+    }
+    finally { $editor.Dispose() }
+    # With no monitor anywhere the empty profile loads as a name-only row, which is allowed only because it already existed.
+    $editor = New-Editor '{"schemaVersion":2,"profiles":{"this-pc":{}},"hotkeys":{}}' @{}
+    try {
+        $result = Assert-Accepted $editor 'An existing empty profile shown as a name-only row'
+        Assert-Equal (Get-Map (Get-Map $result 'profiles') 'this-pc').Count 0 'The name-only existing profile stays empty'
+        Add-EditorRow $editor -Profile 'fresh'
+        Assert-Refused $editor @("'fresh'", 'no monitor assignments') 'A new name-only profile next to an existing empty one'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorBlankLabel {
+    foreach ($blank in @('', '   ')) {
+        $editor = New-Editor '{"schemaVersion":2,"monitors":{"id-a":{"label":""},"id-b":{"label":"Right"}},"profiles":{"work":{"id-a":"hdmi1","id-b":"hdmi2"}},"hotkeys":{}}' @{ 'id-a' = $blank; 'id-b' = 'Right' }
+        try {
+            $row = Get-EditorRow $editor 'work' 'id-a'
+            Assert-Equal ([string]$row.Cells[1].Value) 'id-a' 'A blank label shows the monitor ID'
+            $result = Assert-Accepted $editor 'A monitor with a blank label can be saved'
+            $work = Get-Map (Get-Map $result 'profiles') 'work'
+            Assert-Equal ([string]$work['id-a']) 'hdmi1' 'The blank-label monitor keeps its assignment'
+            Assert-Equal $work.Count 2 'Both monitors keep their assignments'
+            Add-EditorRow $editor -Profile 'second' -Monitor 'id-a' -Port 'displayport1'
+            $result = Assert-Accepted $editor 'A blank-label monitor can be chosen for a new row'
+            Assert-Equal ([string](Get-Map (Get-Map $result 'profiles') 'second')['id-a']) 'displayport1' 'The new row targets the blank-label monitor'
+        }
+        finally { $editor.Dispose() }
+    }
+}
+
+function Invoke-EditorHotkeys {
+    foreach ($bad in @('Ctrl+A+B', 'F5', 'banana', 'Ctrl+')) {
+        $editor = New-DeskEditor
+        try {
+            (Get-EditorRow $editor 'this-pc' 'Left').Cells[5].Value = $bad
+            Assert-Refused $editor @('not valid', "'this-pc'", $bad) "Unparseable hotkey '$bad'"
+        }
+        finally { $editor.Dispose() }
+    }
+    $editor = New-DeskEditor
+    try {
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[5].Value = 'ctrl + ALT + 7'
+        $result = Assert-Accepted $editor 'A hotkey the tray can register'
+        Assert-Equal ([string](Get-Map $result 'hotkeys')['this-pc']) 'ctrl + ALT + 7' 'The hotkey text is saved as typed'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        # Same combination, different case, spacing, and modifier order.
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[5].Value = 'Ctrl+Alt+2'
+        Assert-Refused $editor @("'this-pc'", "'other-pc'", 'hotkey') 'Duplicate hotkeys'
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[5].Value = 'alt + CTRL + 2'
+        Assert-Refused $editor @("'this-pc'", "'other-pc'") 'Duplicate hotkeys differing only in case, spacing, and modifier order'
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[5].Value = 'Ctrl+Shift+2'
+        [void](Assert-Accepted $editor 'A different modifier set is a different combination')
+    }
+    finally { $editor.Dispose() }
+}
+
+function Assert-CalibrationKept {
+    param($Result, [string]$Message)
+    $record = Get-Map $Result 'profileCalibration'
+    Assert-Equal ([string]$record['status']) 'verified' "$Message keeps the calibration status"
+    Assert-Equal ([string]$record['verifiedAt']) '2026-01-01T00:00:00Z' "$Message keeps the verification time"
+}
+
+function Assert-CalibrationReset {
+    param($Result, [string]$Message)
+    $record = Get-Map $Result 'profileCalibration'
+    Assert-Equal ([string]$record['status']) 'untested' "$Message resets the calibration status"
+    Assert-True ($null -eq $record['verifiedAt']) "$Message clears the verification time"
+}
+
+function Invoke-EditorCalibrationKept {
+    $editor = New-DeskEditor
+    try {
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[5].Value = 'Ctrl+Alt+5'
+        $result = Assert-Accepted $editor 'Hotkey-only edit'
+        Assert-Equal ([string](Get-Map $result 'hotkeys')['this-pc']) 'Ctrl+Alt+5' 'The hotkey edit is saved'
+        Assert-CalibrationKept $result 'A hotkey-only edit'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        (Get-EditorRow $editor 'extra' 'Left').Cells[3].Value = '31'
+        Assert-CalibrationKept (Assert-Accepted $editor 'Unrelated profile edit') 'An edit to an unrelated profile'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        # Re-entering identical values (even through a different text form) is not a change.
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[2].Value = 'DisplayPort1'
+        (Get-EditorRow $editor 'extra' 'Left').Cells[3].Value = '030'
+        Assert-CalibrationKept (Assert-Accepted $editor 'Equivalent values') 'Re-entering equivalent values'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor '{"status":"verified","thisProfile":"desk-a","testProfile":"desk-b","verifiedAt":"2026-01-01T00:00:00Z"}' ',"desk-a":{"id-a":"displayport1"},"desk-b":{"id-a":"hdmi1"}'
+    try {
+        # The record names desk-a and desk-b, so this-pc and other-pc are unrelated to it.
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[2].Value = 'hdmi2'
+        Assert-CalibrationKept (Assert-Accepted $editor 'Edit outside the named profiles') 'Editing a profile the record does not name'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorCalibrationReset {
+    $editor = New-DeskEditor
+    try {
+        (Get-EditorRow $editor 'this-pc' 'Left').Cells[2].Value = 'hdmi2'
+        Assert-CalibrationReset (Assert-Accepted $editor 'Input change') 'Changing an input of the tested profile'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        (Get-EditorRow $editor 'other-pc' 'Right').Cells[4].Value = '10'
+        Assert-CalibrationReset (Assert-Accepted $editor 'Volume added') 'Adding a volume to the other profile'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        $row = Get-EditorRow $editor 'other-pc' 'Right'
+        (Get-EditorGrid $editor).Rows.Remove($row)
+        Assert-CalibrationReset (Assert-Accepted $editor 'Assignment removed') 'Removing one monitor assignment'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor
+    try {
+        $grid = Get-EditorGrid $editor
+        foreach ($row in @($grid.Rows | Where-Object { -not $_.IsNewRow -and [string]$_.Cells[0].Value -eq 'other-pc' })) { $grid.Rows.Remove($row) }
+        $result = Assert-Accepted $editor 'Profile removed'
+        Assert-True (-not (Get-Map $result 'profiles').ContainsKey('other-pc')) 'The profile is gone from the saved configuration'
+        Assert-CalibrationReset $result 'Removing a whole profile'
+    }
+    finally { $editor.Dispose() }
+    $editor = New-DeskEditor '{"status":"verified","thisProfile":"desk-a","testProfile":"desk-b","verifiedAt":"2026-01-01T00:00:00Z"}' ',"desk-a":{"id-a":"displayport1"},"desk-b":{"id-a":"hdmi1"}'
+    try {
+        (Get-EditorRow $editor 'desk-b' 'Left').Cells[2].Value = 'hdmi2'
+        Assert-CalibrationReset (Assert-Accepted $editor 'Named profile edit') 'Changing a profile named by the record'
+    }
+    finally { $editor.Dispose() }
+}
+
 function Invoke-EditorInvalidatesCalibration {
-    $json = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left","calibration":{"status":"verified","thisInput":"displayport1","otherInput":"hdmi1","verifiedAt":"2026-01-01T00:00:00Z"}}},"profiles":{"focus":{"id-a":"displayport1"}},"hotkeys":{},"profileCalibration":{"status":"verified","verifiedAt":"2026-01-01T00:00:00Z"}}'
+    $json = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left","calibration":{"status":"verified","thisInput":"displayport1","otherInput":"hdmi1","verifiedAt":"2026-01-01T00:00:00Z"}}},"profiles":{"this-pc":{"id-a":"displayport1"},"other-pc":{"id-a":"hdmi1"}},"hotkeys":{},"profileCalibration":{"status":"verified","thisProfile":"this-pc","testProfile":"other-pc","verifiedAt":"2026-01-01T00:00:00Z"}}'
     $editor = New-Editor $json @{ 'id-a' = 'Left' }
     try {
         $grid = Get-EditorGrid $editor
@@ -180,6 +442,14 @@ function Invoke-Scenario {
         'editor-duplicates' { Invoke-EditorDuplicateLabels }
         'editor-legacy' { Invoke-EditorLegacyTargets }
         'editor-invalidate' { Invoke-EditorInvalidatesCalibration }
+        'editor-blank-name' { Invoke-EditorBlankName }
+        'editor-missing-monitor' { Invoke-EditorMissingMonitor }
+        'editor-empty-profile' { Invoke-EditorEmptyProfile }
+        'editor-existing-empty' { Invoke-EditorExistingEmptyProfile }
+        'editor-blank-label' { Invoke-EditorBlankLabel }
+        'editor-hotkeys' { Invoke-EditorHotkeys }
+        'editor-calibration-kept' { Invoke-EditorCalibrationKept }
+        'editor-calibration-reset' { Invoke-EditorCalibrationReset }
         'setup-preserve' { Invoke-SetupPreserve }
         'setup-identity' { Invoke-SetupIdentityChange }
         default { throw "Unknown interface scenario '$Scenario'." }
@@ -208,7 +478,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the setup behavior fixture.' }
 
     $failures = New-Object Collections.Generic.List[string]
-    foreach ($name in @('editor-preserve', 'editor-duplicates', 'editor-legacy', 'editor-invalidate', 'setup-preserve', 'setup-identity')) {
+    foreach ($name in @('editor-preserve', 'editor-duplicates', 'editor-legacy', 'editor-invalidate', 'editor-blank-name', 'editor-missing-monitor', 'editor-empty-profile', 'editor-existing-empty', 'editor-blank-label', 'editor-hotkeys', 'editor-calibration-kept', 'editor-calibration-reset', 'setup-preserve', 'setup-identity')) {
         $stdout = Join-Path $testRoot "$name.out"; $stderr = Join-Path $testRoot "$name.err"
         $hostPath = (Get-Process -Id $PID).Path
         $quote = { param([string]$Value) '"' + $Value.Replace('"', '\"') + '"' }

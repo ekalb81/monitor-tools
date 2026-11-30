@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 
 internal static class HotkeyRecoveryTests
@@ -216,6 +217,131 @@ internal static class HotkeyRecoveryTests
         }
     }
 
+    private const string LogVariable = "MONITOR_TOOLS_LOG_DIRECTORY";
+
+    private static void WithLogDirectory(string value, Action action)
+    {
+        string previous = Environment.GetEnvironmentVariable(LogVariable);
+        Environment.SetEnvironmentVariable(LogVariable, value);
+        try { action(); }
+        finally { Environment.SetEnvironmentVariable(LogVariable, previous); }
+    }
+
+    private static string NewLogRoot()
+    {
+        return Path.Combine(Path.GetTempPath(), "monitor-tools-traylog-" + Guid.NewGuid().ToString("N"));
+    }
+
+    private static void RemoveLogRoot(string root)
+    {
+        if (Directory.Exists(root) && Path.GetFileName(root).StartsWith("monitor-tools-traylog-", StringComparison.Ordinal)) Directory.Delete(root, true);
+    }
+
+    private static void TrayLogResolvesItsDirectory()
+    {
+        string configured = Path.Combine(Path.GetTempPath(), "monitor-tools-traylog-resolution");
+        WithLogDirectory(configured, delegate {
+            Assert(TrayLog.LogDirectory() == configured, "MONITOR_TOOLS_LOG_DIRECTORY must select the log directory.");
+            Assert(TrayLog.LogPath() == Path.Combine(configured, "tray-error.log"), "The log file must be tray-error.log in that directory.");
+        });
+        string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Monitor Tools", "logs");
+        foreach (string unset in new string[] { null, "", "   " })
+            WithLogDirectory(unset, delegate {
+                Assert(TrayLog.LogDirectory() == fallback, "Without the variable the log belongs in %LOCALAPPDATA%\\Monitor Tools\\logs.");
+            });
+    }
+
+    private static void TrayLogAppendsTimestampedEntries()
+    {
+        string root = NewLogRoot();
+        try
+        {
+            WithLogDirectory(Path.Combine(root, "nested"), delegate {
+                Exception thrown = null;
+                try { throw new InvalidOperationException("first failure"); } catch (Exception error) { thrown = error; }
+                Assert(TrayLog.Write("UI thread exception", thrown), "A normal write must report success.");
+                Assert(TrayLog.Write("Startup failure", new ArgumentException("second failure")), "A second write must succeed.");
+                string text = File.ReadAllText(TrayLog.LogPath());
+                Assert(text.Contains("UI thread exception") && text.Contains("System.InvalidOperationException: first failure"),
+                    "An entry must carry its source, exception type, and message.");
+                Assert(text.Contains("   at "), "An entry must carry the stack trace.");
+                Assert(text.IndexOf("first failure", StringComparison.Ordinal) < text.IndexOf("second failure", StringComparison.Ordinal),
+                    "Entries must be appended in order.");
+                Assert(System.Text.RegularExpressions.Regex.Matches(text, @"(?m)^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d\] ").Count == 2,
+                    "Each entry must start with its own timestamp.");
+            });
+        }
+        finally { RemoveLogRoot(root); }
+    }
+
+    private static void TrayLogStaysUnderItsCap()
+    {
+        string root = NewLogRoot();
+        try
+        {
+            WithLogDirectory(root, delegate {
+                string filler = new string('x', 4000);
+                for (int i = 0; i < 200; i++)
+                {
+                    Assert(TrayLog.Write("entry-" + i, new InvalidOperationException(filler)), "Writes must keep succeeding at the cap.");
+                    long length = new FileInfo(TrayLog.LogPath()).Length;
+                    Assert(length <= TrayLog.MaxBytes, "The log must never exceed " + TrayLog.MaxBytes + " bytes (was " + length + ").");
+                }
+                string text = File.ReadAllText(TrayLog.LogPath());
+                Assert(text.Contains("entry-199"), "The newest entry must survive trimming.");
+                Assert(!text.Contains("entry-0\r\n"), "The oldest entries must be dropped.");
+                Assert(text.Contains("older entries removed"), "Trimming must leave a marker.");
+                Assert(TrayLog.Write("one huge entry", new InvalidOperationException(new string('y', 1000000))), "An oversized entry must be written truncated.");
+                Assert(new FileInfo(TrayLog.LogPath()).Length <= TrayLog.MaxBytes, "An oversized entry must still respect the cap.");
+            });
+        }
+        finally { RemoveLogRoot(root); }
+    }
+
+    private static void TrayLogNeverThrows()
+    {
+        string root = NewLogRoot();
+        try
+        {
+            Directory.CreateDirectory(root);
+            string blocker = Path.Combine(root, "not-a-directory");
+            File.WriteAllText(blocker, "a file where the log directory should be");
+            WithLogDirectory(blocker, delegate {
+                Assert(!TrayLog.Write("unwritable", new InvalidOperationException("ignored")), "An unwritable log directory must be reported as false, not thrown.");
+            });
+            WithLogDirectory(root + "\\bad<>|name", delegate {
+                Assert(!TrayLog.Write("illegal", new InvalidOperationException("ignored")), "An illegal path must be reported as false, not thrown.");
+            });
+            WithLogDirectory(Path.Combine(root, "ok"), delegate {
+                Assert(TrayLog.Write("null fault", null), "A missing exception object must still be logged.");
+            });
+        }
+        finally { RemoveLogRoot(root); }
+    }
+
+    private static void FaultNoticesAreRateLimitedNotSuppressed()
+    {
+        FaultThrottle throttle = new FaultThrottle(TimeSpan.FromSeconds(60));
+        DateTime start = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+        Assert(throttle.TryAcquire(start), "The first fault must be shown.");
+        Assert(!throttle.TryAcquire(start.AddSeconds(1)), "A fault right after a notice must be held back.");
+        Assert(!throttle.TryAcquire(start.AddSeconds(59)), "A fault inside the interval must be held back.");
+        Assert(throttle.TryAcquire(start.AddSeconds(60)), "A later, different fault must be shown once the interval has passed.");
+        Assert(!throttle.TryAcquire(start.AddSeconds(61)), "The interval restarts at the last notice.");
+        Assert(throttle.TryAcquire(start.AddSeconds(30)), "A clock moved backwards must not mute notices.");
+    }
+
+    private static void StartupCleanupRunsEveryStepAndNeverThrows()
+    {
+        List<string> ran = new List<string>();
+        TrayProgram.RunAll(
+            delegate { ran.Add("one"); throw new InvalidOperationException("cleanup failure one"); },
+            delegate { ran.Add("two"); },
+            delegate { ran.Add("three"); throw new ObjectDisposedException("three"); },
+            delegate { ran.Add("four"); });
+        Assert(String.Join(",", ran.ToArray()) == "one,two,three,four", "A failing cleanup step must not skip later steps or escape.");
+    }
+
     internal static int Main()
     {
         try
@@ -227,6 +353,14 @@ internal static class HotkeyRecoveryTests
             DisposalCancelsAndReleases();
             InvalidAndNonTransientFailuresDoNotRetry();
             Console.WriteLine("PASS: hotkey recovery is bounded, preserves successful registrations, and cancels stale work.");
+            TrayLogResolvesItsDirectory();
+            TrayLogAppendsTimestampedEntries();
+            TrayLogStaysUnderItsCap();
+            TrayLogNeverThrows();
+            Console.WriteLine("PASS: tray error log resolves its directory, appends timestamped entries, stays under its cap, and never throws.");
+            FaultNoticesAreRateLimitedNotSuppressed();
+            StartupCleanupRunsEveryStepAndNeverThrows();
+            Console.WriteLine("PASS: fault notices are rate limited rather than suppressed, and startup cleanup isolates each step.");
             return 0;
         }
         catch (Exception error)

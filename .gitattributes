@@ -1,0 +1,8 @@
+# Store text as LF in the repository and check it out as LF on every platform.
+* text=auto eol=lf
+
+# cmd.exe launchers are checked out with CRLF.
+*.cmd text eol=crlf
+
+# Visual baselines are byte-exact images.
+*.png binary

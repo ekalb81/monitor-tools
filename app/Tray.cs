@@ -16,6 +16,9 @@ using Microsoft.Win32;
 
 internal static class TrayProgram
 {
+    private static TrayApplication current;
+    private static readonly FaultThrottle faultThrottle = new FaultThrottle(TimeSpan.FromSeconds(60));
+
     [STAThread]
     private static int Main()
     {
@@ -23,11 +26,138 @@ internal static class TrayProgram
         using (Mutex singleInstance = new Mutex(true, "Local\\MonitorTools.Tray", out created))
         {
             if (!created) return 0;
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            using (TrayApplication tray = new TrayApplication()) Application.Run(tray);
+            try
+            {
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { ReportFault("UI thread exception", e.Exception); };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e) {
+                    TrayLog.Write(e.IsTerminating ? "Unhandled exception (terminating)" : "Unhandled exception", e.ExceptionObject);
+                };
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                using (TrayApplication tray = new TrayApplication())
+                {
+                    current = tray;
+                    Application.Run(tray);
+                    current = null;
+                }
+            }
+            catch (Exception error)
+            {
+                TrayLog.Write("Startup failure", error);
+                try
+                {
+                    MessageBox.Show("Monitor Tools could not start. Details were written to:\r\n" + TrayLog.LogPath(), "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                catch (Exception) { }
+                return 1;
+            }
         }
         return 0;
+    }
+
+    // Runs every step even when earlier ones throw, so cleanup after a failure can never replace the failure being reported.
+    internal static void RunAll(params Action[] steps)
+    {
+        foreach (Action step in steps)
+        {
+            try { step(); }
+            catch (Exception) { }
+        }
+    }
+
+    // Logs every UI-thread fault but shows a balloon at most once a minute, so a repeating fault cannot flood the desktop.
+    private static void ReportFault(string source, Exception error)
+    {
+        try
+        {
+            TrayLog.Write(source, error);
+            if (!faultThrottle.TryAcquire(DateTime.UtcNow)) return;
+            string text = "An unexpected error was logged to " + TrayLog.LogPath() + ". Monitor Tools is still running.";
+            TrayApplication tray = current;
+            if (tray != null) tray.ShowFault(text);
+            else MessageBox.Show(text, "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        catch (Exception) { }
+    }
+}
+
+internal sealed class FaultThrottle
+{
+    private readonly TimeSpan interval;
+    private DateTime last = DateTime.MinValue;
+    private bool used;
+
+    internal FaultThrottle(TimeSpan minimumInterval) { interval = minimumInterval; }
+
+    // True when a notice may be shown at the given time; records it so the next one waits for the interval.
+    internal bool TryAcquire(DateTime now)
+    {
+        if (used && now >= last && now - last < interval) return false;
+        used = true; last = now;
+        return true;
+    }
+}
+
+internal static class TrayLog
+{
+    internal const string FileName = "tray-error.log";
+    internal const int MaxBytes = 256 * 1024;
+    private const int MaxEntryCharacters = 32000;
+    private static readonly object gate = new object();
+
+    // Same rule as Get-MonitorToolsLogDirectory in MonitorTools.Common.ps1.
+    internal static string LogDirectory()
+    {
+        string configured = Environment.GetEnvironmentVariable("MONITOR_TOOLS_LOG_DIRECTORY");
+        if (!String.IsNullOrWhiteSpace(configured)) return configured;
+        return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Monitor Tools\\logs");
+    }
+
+    internal static string LogPath() { return System.IO.Path.Combine(LogDirectory(), FileName); }
+
+    // Appends a timestamped entry, trimming the oldest content to stay under MaxBytes. Never throws; returns whether it wrote.
+    internal static bool Write(string source, object fault)
+    {
+        try
+        {
+            string text = fault == null ? "(no exception object)" : fault.ToString();
+            if (text.Length > MaxEntryCharacters) text = text.Substring(0, MaxEntryCharacters) + " [entry truncated]";
+            string entry = "[" + DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:ss.fffzzz") + "] " + source + "\r\n" + text + "\r\n\r\n";
+            byte[] added = new UTF8Encoding(false).GetBytes(entry);
+            lock (gate)
+            {
+                string path = LogPath();
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                long length = File.Exists(path) ? new FileInfo(path).Length : 0;
+                if (length + added.Length <= MaxBytes)
+                {
+                    using (FileStream stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)) stream.Write(added, 0, added.Length);
+                    return true;
+                }
+                // Keep the newest half of the budget from the old content, starting at a line boundary.
+                int keep = (int)Math.Min(length, MaxBytes / 2);
+                byte[] tail = new byte[keep];
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    stream.Seek(length - keep, SeekOrigin.Begin);
+                    int read = 0;
+                    while (read < keep) { int count = stream.Read(tail, read, keep - read); if (count <= 0) break; read += count; }
+                    keep = read;
+                }
+                int start = 0;
+                if (keep == MaxBytes / 2) { start = Array.IndexOf(tail, (byte)'\n'); start = start < 0 ? keep : start + 1; }
+                byte[] marker = new UTF8Encoding(false).GetBytes("[older entries removed to keep this log small]\r\n");
+                using (FileStream stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
+                {
+                    stream.Write(marker, 0, marker.Length);
+                    stream.Write(tail, start, keep - start);
+                    stream.Write(added, 0, added.Length);
+                }
+            }
+            return true;
+        }
+        catch (Exception) { return false; }
     }
 }
 
@@ -53,25 +183,54 @@ internal sealed class TrayApplication : ApplicationContext
     private bool exiting;
     private bool settingsRunning;
     private bool diagnosticsRunning;
+    private ProfileEditor openEditor;
 
     internal TrayApplication()
     {
-        dispatcher.CreateControl();
-        worker = new WorkerClient(root);
-        configPath = ResolveConfigPath();
-        icon.Icon = SystemIcons.Application;
-        icon.Text = "Monitor Tools";
-        icon.Visible = true;
-        icon.DoubleClick += delegate { ShowEditor(); };
-        hotkeys.Pressed += delegate(string profile) { RunProfile(profile, null); };
-        hotkeys.RegistrationFailed += HotkeyRegistrationFailed;
-        rescanTimer.Interval = 1500;
-        rescanTimer.Tick += delegate { rescanTimer.Stop(); RefreshInventory(false); };
-        SystemEvents.DisplaySettingsChanged += DisplayChanged;
-        SystemEvents.PowerModeChanged += PowerChanged;
-        LoadConfig();
-        BuildMenu();
-        RefreshInventory(false);
+        try
+        {
+            dispatcher.CreateControl();
+            worker = new WorkerClient(root);
+            // Runs on a pool thread; TrayLog is thread-safe and never throws.
+            worker.IdleExitObserved = delegate(string detail) {
+                TrayLog.Write("Worker exited while idle and was replaced", String.IsNullOrWhiteSpace(detail) ? "(no error output)" : detail);
+            };
+            configPath = ResolveConfigPath();
+            icon.Icon = SystemIcons.Application;
+            icon.Text = "Monitor Tools";
+            icon.Visible = true;
+            icon.DoubleClick += delegate { ShowEditor(); };
+            hotkeys.Pressed += delegate(string profile) { RunProfile(profile, null); };
+            hotkeys.RegistrationFailed += HotkeyRegistrationFailed;
+            rescanTimer.Interval = 1500;
+            rescanTimer.Tick += delegate { rescanTimer.Stop(); RefreshInventory(false); };
+            SystemEvents.DisplaySettingsChanged += DisplayChanged;
+            SystemEvents.PowerModeChanged += PowerChanged;
+            LoadConfig();
+            BuildMenu();
+            RefreshInventory(false);
+        }
+        catch (Exception)
+        {
+            // Leave no ghost tray icon, hotkeys, or system event hooks behind a failed startup.
+            // Each step is isolated so a failing cleanup cannot replace the startup exception that Main reports.
+            TrayProgram.RunAll(
+                delegate { SystemEvents.DisplaySettingsChanged -= DisplayChanged; },
+                delegate { SystemEvents.PowerModeChanged -= PowerChanged; },
+                delegate { rescanTimer.Dispose(); },
+                delegate { icon.Visible = false; },
+                delegate { icon.Dispose(); },
+                delegate { hotkeys.Dispose(); },
+                delegate { if (worker != null) worker.Dispose(); },
+                delegate { dispatcher.Dispose(); });
+            throw;
+        }
+    }
+
+    internal void ShowFault(string text)
+    {
+        if (exiting || dispatcher.IsDisposed) return;
+        icon.ShowBalloonTip(8000, "Monitor Tools", Truncate(text, 240), ToolTipIcon.Error);
     }
 
     private string ResolveConfigPath()
@@ -175,7 +334,7 @@ internal sealed class TrayApplication : ApplicationContext
         object itemValue;
         Dictionary<string, object> item;
         object label;
-        if (monitors.TryGetValue(stableId, out itemValue) && (item = ObjectMap(itemValue)) != null && item.TryGetValue("label", out label))
+        if (monitors.TryGetValue(stableId, out itemValue) && (item = ObjectMap(itemValue)) != null && item.TryGetValue("label", out label) && !String.IsNullOrWhiteSpace(Convert.ToString(label)))
             return Convert.ToString(label);
         Dictionary<string, object> live = inventory.FirstOrDefault(delegate(Dictionary<string, object> candidate) {
             object id; return candidate.TryGetValue("StableId", out id) && String.Equals(Convert.ToString(id), stableId, StringComparison.OrdinalIgnoreCase);
@@ -278,12 +437,13 @@ internal sealed class TrayApplication : ApplicationContext
             recent = "Queued " + ProfileDisplayName(profile) + "; it will run after the active operation.";
             BuildMenu(); return;
         }
+        // Everything after the flag is set sits inside the try, so no exit path can leave commandRunning stuck on.
         commandRunning = true;
         bool refreshAfter = false;
-        recent = "Switching " + ProfileDisplayName(profile) + (monitorId == null ? "" : " on " + MonitorLabel(monitorId)) + "...";
-        BuildMenu();
         try
         {
+            recent = "Switching " + ProfileDisplayName(profile) + (monitorId == null ? "" : " on " + MonitorLabel(monitorId)) + "...";
+            BuildMenu();
             Dictionary<string, object> request = new Dictionary<string, object>();
             request["action"] = "profile";
             request["profile"] = profile;
@@ -309,14 +469,15 @@ internal sealed class TrayApplication : ApplicationContext
             commandRunning = false;
             if (!exiting)
             {
-                BuildMenu();
-                if (pendingProfile != null)
+                // Take the queued request before touching the menu, so a menu failure cannot strand or replay it.
+                string nextProfile = pendingProfile, nextMonitor = pendingMonitorId;
+                pendingProfile = null; pendingMonitorId = null;
+                try { BuildMenu(); }
+                finally
                 {
-                    string nextProfile = pendingProfile, nextMonitor = pendingMonitorId;
-                    pendingProfile = null; pendingMonitorId = null;
-                    RunProfile(nextProfile, nextMonitor);
+                    if (nextProfile != null) RunProfile(nextProfile, nextMonitor);
+                    if (refreshAfter) QueueInventoryRefresh(false);
                 }
-                if (refreshAfter) QueueInventoryRefresh(false);
             }
         }
     }
@@ -386,13 +547,43 @@ internal sealed class TrayApplication : ApplicationContext
     private async void ShowEditor()
     {
         if (exiting || settingsRunning) return;
-        using (ProfileEditor editor = new ProfileEditor(config, MonitorLabel, HotkeyMap()))
+        // The tray icon stays clickable while the modal editor is up; a second request surfaces the open editor instead of
+        // starting another one from the same configuration snapshot.
+        if (openEditor != null)
         {
-            if (editor.ShowDialog() != DialogResult.OK) return;
-            settingsRunning = true; BuildMenu();
+            if (!openEditor.IsDisposed)
+            {
+                if (openEditor.WindowState == FormWindowState.Minimized) openEditor.WindowState = FormWindowState.Normal;
+                openEditor.Activate();
+                openEditor.BringToFront();
+            }
+            return;
+        }
+        ProfileEditor editor = null;
+        try
+        {
+            DialogResult choice;
+            try
+            {
+                editor = new ProfileEditor(config, MonitorLabel, HotkeyMap());
+                openEditor = editor;
+                choice = editor.ShowDialog();
+            }
+            catch (Exception error)
+            {
+                // A malformed configuration must give the same visible answer on every attempt.
+                TrayLog.Write("Profile editor failed to open", error);
+                MessageBox.Show("The profile editor could not open: " + error.Message + "\r\nDetails were written to:\r\n" + TrayLog.LogPath(), "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            finally { openEditor = null; }
+            if (choice != DialogResult.OK) return;
+            // The flag is set immediately before the try whose finally clears it; nothing that can throw sits between.
+            settingsRunning = true;
             bool saved = false;
             try
             {
+                BuildMenu();
                 Dictionary<string, object> request = new Dictionary<string, object>();
                 request["action"] = "saveConfig";
                 request["config"] = editor.Result;
@@ -409,31 +600,31 @@ internal sealed class TrayApplication : ApplicationContext
                 settingsRunning = false;
                 if (!exiting)
                 {
-                    BuildMenu();
-                    if (!saved) { pendingProfile = null; pendingMonitorId = null; }
-                    else if (pendingProfile != null)
-                    {
-                        string nextProfile = pendingProfile, nextMonitor = pendingMonitorId;
-                        pendingProfile = null; pendingMonitorId = null;
-                        RunProfile(nextProfile, nextMonitor);
-                    }
+                    // A request queued during the save runs only if the save succeeded; either way it is taken before the menu is rebuilt.
+                    string nextProfile = saved ? pendingProfile : null, nextMonitor = saved ? pendingMonitorId : null;
+                    pendingProfile = null; pendingMonitorId = null;
+                    try { BuildMenu(); }
+                    finally { if (nextProfile != null) RunProfile(nextProfile, nextMonitor); }
                 }
             }
         }
+        finally { if (editor != null) editor.Dispose(); }
     }
 
     private async void ExportDiagnostics()
     {
         if (exiting || diagnosticsRunning) return;
-        using (SaveFileDialog dialog = new SaveFileDialog())
+        // Set before any dialog is shown: the tray icon stays clickable while the file dialog and prompts are open.
+        diagnosticsRunning = true;
+        try
         {
-            dialog.Title = "Export Monitor Tools diagnostics";
-            dialog.Filter = "JSON document (*.json)|*.json";
-            dialog.FileName = "monitor-tools-diagnostics-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json";
-            if (dialog.ShowDialog() != DialogResult.OK) return;
-            diagnosticsRunning = true; BuildMenu();
-            try
+            BuildMenu();
+            using (SaveFileDialog dialog = new SaveFileDialog())
             {
+                dialog.Title = "Export Monitor Tools diagnostics";
+                dialog.Filter = "JSON document (*.json)|*.json";
+                dialog.FileName = "monitor-tools-diagnostics-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".json";
+                if (dialog.ShowDialog() != DialogResult.OK) return;
                 bool includeCapabilities = MessageBox.Show("Include a slower DDC/CI capabilities query? Monitor capability reports can be inaccurate.", "Diagnostics detail", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
                 Dictionary<string, object> request = new Dictionary<string, object>();
                 request["action"] = "diagnostics";
@@ -444,9 +635,9 @@ internal sealed class TrayApplication : ApplicationContext
                 recent = "Diagnostics saved to " + dialog.FileName;
                 BuildMenu();
             }
-            catch (Exception error) { if (!exiting) MessageBox.Show(error.Message, "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-            finally { diagnosticsRunning = false; if (!exiting) BuildMenu(); }
         }
+        catch (Exception error) { if (!exiting) MessageBox.Show(error.Message, "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        finally { diagnosticsRunning = false; if (!exiting) BuildMenu(); }
     }
 
     private void DisplayChanged(object sender, EventArgs e) { ScheduleRescan(); }
@@ -501,7 +692,7 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
         registrationManager.Replace(values);
     }
 
-    private static bool TryParse(string value, out uint modifiers, out uint key)
+    internal static bool TryParse(string value, out uint modifiers, out uint key)
     {
         modifiers = 0; key = 0;
         bool hasBaseKey = false;
@@ -781,13 +972,17 @@ internal sealed class ProfileEditor : Form
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
     private readonly DataGridView grid = new DataGridView();
     private readonly Dictionary<string, object> original;
+    private readonly Dictionary<string, object> baseline;
     private readonly Func<string, string> monitorLabel;
     private readonly Dictionary<string, string> labelToId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     internal Dictionary<string, object> Result { get; private set; }
 
     internal ProfileEditor(Dictionary<string, object> source, Func<string, string> labeler, Dictionary<string, string> hotkeys)
     {
-        original = json.Deserialize<Dictionary<string, object>>(json.Serialize(source));
+        string snapshot = json.Serialize(source);
+        original = json.Deserialize<Dictionary<string, object>>(snapshot);
+        // Untouched copy of the configuration the editor was opened with, for deciding what a save really changed.
+        baseline = json.Deserialize<Dictionary<string, object>>(snapshot);
         monitorLabel = labeler;
         Text = "Profiles and hotkeys";
         ClientSize = new Size(900, 450);
@@ -831,13 +1026,13 @@ internal sealed class ProfileEditor : Form
         Dictionary<string, int> labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (string id in allMonitorIds)
         {
-            string baseLabel = monitorLabel(id);
+            string baseLabel = DisplayLabel(id);
             labelCounts[baseLabel] = labelCounts.ContainsKey(baseLabel) ? labelCounts[baseLabel] + 1 : 1;
         }
         monitorColumn.Items.Add("");
         foreach (string id in allMonitorIds)
         {
-            string baseLabel = monitorLabel(id);
+            string baseLabel = DisplayLabel(id);
             string label = labelCounts[baseLabel] > 1 ? baseLabel + " [" + id + "]" : baseLabel;
             idToLabel[id] = label; labelToId[label] = id; labelToId[id] = id; monitorColumn.Items.Add(label);
         }
@@ -862,6 +1057,13 @@ internal sealed class ProfileEditor : Form
         }
     }
 
+    // A monitor with a blank or missing label is shown by its ID; a blank cell would collide with the empty "no monitor" choice.
+    private string DisplayLabel(string id)
+    {
+        string label = monitorLabel(id);
+        return String.IsNullOrWhiteSpace(label) ? id : label;
+    }
+
     private static Dictionary<string, object> MapValue(Dictionary<string, object> parent, string key)
     {
         object value;
@@ -879,55 +1081,103 @@ internal sealed class ProfileEditor : Form
     {
         try
         {
-            Dictionary<string, object> profiles = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-            Dictionary<string, object> hotkeyValues = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-            foreach (DataGridViewRow row in grid.Rows)
-            {
-                if (row.IsNewRow) continue;
-                string name = Convert.ToString(row.Cells[0].Value).Trim();
-                if (name.Length == 0) continue;
-                if (!Regex.IsMatch(name, "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")) throw new InvalidOperationException("Profile names use 1-64 letters, digits, hyphens, or underscores.");
-                Dictionary<string, object> assignments;
-                if (!profiles.ContainsKey(name)) { assignments = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase); profiles[name] = assignments; }
-                else assignments = (Dictionary<string, object>)profiles[name];
-                string monitor = Convert.ToString(row.Cells[1].Value).Trim(), input = Convert.ToString(row.Cells[2].Value).Trim();
-                string brightness = Convert.ToString(row.Cells[3].Value).Trim(), volume = Convert.ToString(row.Cells[4].Value).Trim();
-                string hotkey = Convert.ToString(row.Cells[5].Value).Trim();
-                if (hotkey.Length > 0)
-                {
-                    if (hotkeyValues.ContainsKey(name) && !String.Equals(Convert.ToString(hotkeyValues[name]), hotkey, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Use one hotkey per profile.");
-                    hotkeyValues[name] = hotkey;
-                }
-                if (monitor.Length == 0 || (input.Length == 0 && brightness.Length == 0 && volume.Length == 0)) continue;
-                string stableId;
-                if (!labelToId.TryGetValue(monitor, out stableId))
-                    throw new InvalidOperationException("Unknown monitor '" + monitor + "'.");
-                if (assignments.ContainsKey(stableId)) throw new InvalidOperationException("Each profile may assign a monitor only once.");
-                int percentage;
-                if (brightness.Length > 0 && (!Int32.TryParse(brightness, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Brightness must be 0-100.");
-                if (volume.Length > 0 && (!Int32.TryParse(volume, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Volume must be 0-100.");
-                if (brightness.Length == 0 && volume.Length == 0) assignments[stableId] = input;
-                else
-                {
-                    Dictionary<string, object> scene = new Dictionary<string, object>();
-                    if (input.Length > 0) scene["input"] = input;
-                    if (brightness.Length > 0) scene["brightness"] = Int32.Parse(brightness);
-                    if (volume.Length > 0) scene["volume"] = Int32.Parse(volume);
-                    assignments[stableId] = scene;
-                }
-            }
-            if (profiles.Count == 0) throw new InvalidOperationException("Add at least one profile.");
-            original["profiles"] = profiles;
-            Dictionary<string, object> settings = MapValue(original, "settings");
-            settings["hotkeys"] = hotkeyValues;
-            original["settings"] = settings;
-            original["hotkeys"] = hotkeyValues;
-            InvalidateCalibrations(profiles);
-            Result = original;
+            Dictionary<string, object> built;
+            string problem = TryBuildResult(out built);
+            if (problem != null) { MessageBox.Show(this, problem, "Profiles", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            Result = built;
             DialogResult = DialogResult.OK;
             Close();
         }
         catch (Exception error) { MessageBox.Show(this, error.Message, "Profiles", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+    }
+
+    // Validates the grid and builds the configuration to save. Returns null on success, otherwise the message to show;
+    // nothing is modified when a message is returned.
+    internal string TryBuildResult(out Dictionary<string, object> result)
+    {
+        result = null;
+        try { result = BuildResult(); return null; }
+        catch (InvalidOperationException error) { return error.Message; }
+    }
+
+    private Dictionary<string, object> BuildResult()
+    {
+        Dictionary<string, object> profiles = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, object> hotkeyValues = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> namedMonitor = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (DataGridViewRow row in grid.Rows)
+        {
+            if (row.IsNewRow) continue;
+            string label = "Row " + (row.Index + 1);
+            string name = Convert.ToString(row.Cells[0].Value).Trim();
+            string monitor = Convert.ToString(row.Cells[1].Value).Trim(), input = Convert.ToString(row.Cells[2].Value).Trim();
+            string brightness = Convert.ToString(row.Cells[3].Value).Trim(), volume = Convert.ToString(row.Cells[4].Value).Trim();
+            string hotkey = Convert.ToString(row.Cells[5].Value).Trim();
+            if (name.Length == 0)
+            {
+                if (monitor.Length == 0 && input.Length == 0 && brightness.Length == 0 && volume.Length == 0 && hotkey.Length == 0) continue;
+                throw new InvalidOperationException(label + " has values but no profile name. Enter a profile name or clear the row.");
+            }
+            if (!Regex.IsMatch(name, "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")) throw new InvalidOperationException("Profile names use 1-64 letters, digits, hyphens, or underscores.");
+            Dictionary<string, object> assignments;
+            if (!profiles.ContainsKey(name)) { assignments = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase); profiles[name] = assignments; }
+            else assignments = (Dictionary<string, object>)profiles[name];
+            if (hotkey.Length > 0)
+            {
+                if (hotkeyValues.ContainsKey(name) && !String.Equals(Convert.ToString(hotkeyValues[name]), hotkey, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Use one hotkey per profile.");
+                hotkeyValues[name] = hotkey;
+            }
+            if (monitor.Length == 0 && (input.Length > 0 || brightness.Length > 0 || volume.Length > 0))
+                throw new InvalidOperationException(label + " (profile '" + name + "') sets an input, brightness, or volume but has no monitor. Choose a monitor or clear those cells.");
+            if (monitor.Length > 0) namedMonitor.Add(name);
+            if (monitor.Length == 0 || (input.Length == 0 && brightness.Length == 0 && volume.Length == 0)) continue;
+            string stableId;
+            if (!labelToId.TryGetValue(monitor, out stableId))
+                throw new InvalidOperationException("Unknown monitor '" + monitor + "'.");
+            if (assignments.ContainsKey(stableId)) throw new InvalidOperationException("Each profile may assign a monitor only once.");
+            int percentage;
+            if (brightness.Length > 0 && (!Int32.TryParse(brightness, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Brightness must be 0-100.");
+            if (volume.Length > 0 && (!Int32.TryParse(volume, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Volume must be 0-100.");
+            if (brightness.Length == 0 && volume.Length == 0) assignments[stableId] = input;
+            else
+            {
+                Dictionary<string, object> scene = new Dictionary<string, object>();
+                if (input.Length > 0) scene["input"] = input;
+                if (brightness.Length > 0) scene["brightness"] = Int32.Parse(brightness);
+                if (volume.Length > 0) scene["volume"] = Int32.Parse(volume);
+                assignments[stableId] = scene;
+            }
+        }
+        if (profiles.Count == 0) throw new InvalidOperationException("Add at least one profile.");
+        foreach (KeyValuePair<string, object> profile in profiles)
+        {
+            Dictionary<string, object> assignments = (Dictionary<string, object>)profile.Value;
+            // Allowed: a profile that already was empty when the editor opened (older builds and both validators accept it),
+            // and one whose rows all name a monitor with blank values, which means "leave every monitor unchanged".
+            if (assignments.Count == 0 && !namedMonitor.Contains(profile.Key) && !WasEmptyProfile(profile.Key))
+                throw new InvalidOperationException("Profile '" + profile.Key + "' has no monitor assignments. Choose a monitor for it, or delete the profile's rows.");
+        }
+        // Hotkeys must parse with the parser the tray registers with, and two profiles cannot share a key combination.
+        Dictionary<ulong, string> claimed = new Dictionary<ulong, string>();
+        foreach (KeyValuePair<string, object> pair in hotkeyValues)
+        {
+            string text = Convert.ToString(pair.Value);
+            uint modifiers, key;
+            if (!HotkeyWindow.TryParse(text, out modifiers, out key))
+                throw new InvalidOperationException("Hotkey '" + text + "' for profile '" + pair.Key + "' is not valid. Use at least one modifier (Ctrl, Alt, Shift, Win) and one key, for example Ctrl+Alt+1.");
+            ulong combination = ((ulong)modifiers << 32) | key;
+            string other;
+            if (claimed.TryGetValue(combination, out other))
+                throw new InvalidOperationException("Profiles '" + other + "' and '" + pair.Key + "' both use the hotkey " + text + ". Give each profile its own key combination.");
+            claimed[combination] = pair.Key;
+        }
+        original["profiles"] = profiles;
+        Dictionary<string, object> settings = MapValue(original, "settings");
+        settings["hotkeys"] = hotkeyValues;
+        original["settings"] = settings;
+        original["hotkeys"] = hotkeyValues;
+        InvalidateCalibrations(profiles);
+        return original;
     }
 
     private static string ProfileInput(Dictionary<string, object> profiles, string profileName, string monitorId)
@@ -958,7 +1208,61 @@ internal sealed class ProfileEditor : Form
                 calibration["thisInput"] = thisInput; calibration["otherInput"] = otherInput;
             }
         }
-        Dictionary<string, object> full = MapValue(original, "profileCalibration");
-        full["status"] = "untested"; full["verifiedAt"] = null; original["profileCalibration"] = full;
+        // The whole-profile record is only stale when the assignments of the profiles it tested changed (or one was removed).
+        object fullValue;
+        Dictionary<string, object> full;
+        if (original.TryGetValue("profileCalibration", out fullValue) && (full = fullValue as Dictionary<string, object>) != null &&
+            CalibratedProfilesChanged(full, profiles))
+        {
+            full["status"] = "untested"; full["verifiedAt"] = null;
+        }
+    }
+
+    private bool WasEmptyProfile(string name)
+    {
+        foreach (KeyValuePair<string, object> profile in MapValue(baseline, "profiles"))
+        {
+            if (!String.Equals(profile.Key, name, StringComparison.OrdinalIgnoreCase)) continue;
+            Dictionary<string, object> assignments = profile.Value as Dictionary<string, object>;
+            return assignments != null && assignments.Count == 0;
+        }
+        return false;
+    }
+
+    private bool CalibratedProfilesChanged(Dictionary<string, object> record, Dictionary<string, object> profiles)
+    {
+        Dictionary<string, object> before = MapValue(baseline, "profiles");
+        string thisName = SceneValue(record, "thisProfile"), testName = SceneValue(record, "testProfile");
+        foreach (string name in new[] { String.IsNullOrWhiteSpace(thisName) ? "this-pc" : thisName.Trim(), String.IsNullOrWhiteSpace(testName) ? "other-pc" : testName.Trim() })
+            if (!String.Equals(ProfileSignature(before, name), ProfileSignature(profiles, name), StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    // Canonical text of a profile's effective assignments (input, brightness, volume per monitor); null when the profile is absent.
+    private static string ProfileSignature(Dictionary<string, object> profiles, string name)
+    {
+        foreach (KeyValuePair<string, object> profile in profiles)
+        {
+            if (!String.Equals(profile.Key, name, StringComparison.OrdinalIgnoreCase)) continue;
+            Dictionary<string, object> assignments = profile.Value as Dictionary<string, object>;
+            if (assignments == null) return "";
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, object> assignment in assignments)
+            {
+                Dictionary<string, object> scene = assignment.Value as Dictionary<string, object>;
+                string input = scene == null ? Convert.ToString(assignment.Value) : SceneValue(scene, "input");
+                parts.Add(assignment.Key.ToLowerInvariant() + "=" + (input ?? "").Trim().ToLowerInvariant() + "|" +
+                    NormalizedNumber(scene == null ? "" : SceneValue(scene, "brightness")) + "|" + NormalizedNumber(scene == null ? "" : SceneValue(scene, "volume")));
+            }
+            parts.Sort(StringComparer.Ordinal);
+            return String.Join(";", parts.ToArray());
+        }
+        return null;
+    }
+
+    private static string NormalizedNumber(string value)
+    {
+        int number;
+        return Int32.TryParse(value, out number) ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : (value ?? "").Trim();
     }
 }

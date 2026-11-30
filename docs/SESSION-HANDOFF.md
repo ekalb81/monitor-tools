@@ -1,6 +1,33 @@
 # Session handoff
 
-Recorded September 21, 2026. This captures the September 15–17 implementation and hardware investigation, plus the subsequent documentation review. Hardware observations are dated evidence, not a fresh inspection of the installed application.
+Recorded September 21, 2026 and updated November 30, 2026. This captures the September 15–17 implementation and hardware investigation, the subsequent documentation review, and the November 30 code review and fixes. Hardware observations are dated evidence, not a fresh inspection of the installed application.
+
+## November 30, 2026 review and fixes
+
+A full review found the hardware-safety core sound (complete-plan validation before writes, no automatic replay) and fixed the defects below. No monitor input was switched, nothing was installed, and the running tray was not stopped. See the [changelog](CHANGELOG.md) for the complete list.
+
+**Both hosted CI failures are explained.**
+
+- `TestProductionTransport` / `Invalid JSON primitive` (run 35298367790): reproduced locally by launching `tests\Test-WorkerClient.ps1` under `chcp 65001`; it passed under 437. With a UTF-8 parent console, .NET Framework's `Process.Start` writes a byte-order mark into the worker's redirected input before the first request, and neither the worker nor the test stub skipped it. `tests\Test-WorkerService.ps1` failed the same way against the real worker, so this was a product defect, not only a test artifact: a tray on a system whose ANSI code page is 65001 would never have reached its worker. Fixed in `engine/Worker.cs`; both suites now also run under 65001.
+- `Test-Engine.ps1` "expected '3', received '1'" ([run 35675839016](https://github.com/ekalb81/monitor-tools/actions/runs/35675839016), the documentation commit): the test chose the "latest" operation log by file name. Names carry a timestamp and a random GUID, and Windows PowerShell 5.1's clock advances in steps (0.5–1 ms measured on Twingo), so two logs written within one step sort by GUID. This cause is inferred from the code and the received value, not reproduced. The test now reads the file its own operation created. `MonitorTools.Common.ps1`, `Export-Diagnostics.ps1`, and `engine/WorkerDiagnostics.cs` still order records by name for retention and "latest 20"; a tie there can only misorder records written within the same clock step.
+
+**Local validation on November 30** used Windows PowerShell **5.1.26100.9818** and PowerShell **7.6.10**. `Build-Setup.ps1` succeeded, `Run-AllTests.ps1 -IncludeExecutable` passed on 5.1, and `Run-AllTests.ps1` passed on 7. The two worker suites also passed when launched under code page 65001. **The pixel comparison of the nine visual fixtures was skipped**, because font smoothing is turned off for this Windows account (`HKCU\Control Panel\Desktop\FontSmoothing = 0`) while the baselines were captured with ClearType; layout assertions ran and passed. The setup window and profile editor code changed, and the evidence that their rendering did not is indirect: a forced comparison (`-RequirePixelComparison`) reported the same changed-pixel ratio for every fixture before and after the changes, to eight decimal places, so the only differences from the baselines remain the text antialiasing. That is not a passing pixel comparison. **Hosted CI has not run on these changes**, and the `@v7` action versions and the CI font-smoothing check have never run there.
+
+**Review of the fixes.** Two independent reviews of the first round found further defects, all fixed and tested before this record was written. The most serious: carrying forward an undetected monitor made the install-time profile preview fail, so setup could not install while a saved monitor was asleep. Others included setup and the installer choosing different profile files, a failed rollback followed by deletion of the preserved copy, and an editor rule that blocked saving any configuration containing an empty profile.
+
+**Not exercised.** The tray's new dialog guards, exception handling, and balloon were compile-checked and unit-tested where headless tests could reach them; the real tray was not launched. Installer changes were tested against isolated temporary roots with stand-in executables, never against the real installation.
+
+**Installed state on Twingo, inspected November 30.** The installed copy is still the September 18 build from before the worker: `app\MonitorTools.exe` is present and `app\MonitorTools.Worker.exe` is not. Its manifest reports `2.0.0`, the same version as current sources, so bump `VERSION` before installing a new build. It is in daily use; operation logs run through late November.
+
+**Open items.**
+
+1. Push and obtain a passing hosted CI run. CI always runs the pixel comparison; if it fails and the hosted session does not report ClearType, the failure output leads with that difference.
+2. Bump `VERSION`, install the current build through `dist\Setup.exe`, and confirm the tray has its worker.
+3. Verify switching and return with the compiled tray path on the desk and record the visible result in `TESTING-NOTES.md`.
+4. Test a brightness/volume scene on the desk. Scene write order (input first) was deliberately left unchanged; see the [configuration reference](CONFIGURATION.md).
+5. Choose a license; the repository is public and has none.
+
+The sections below are the September record. Where they say the CI root cause is unknown or name only one failure, this section supersedes them.
 
 ## Repository state and milestones
 

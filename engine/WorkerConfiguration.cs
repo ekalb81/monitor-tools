@@ -129,7 +129,11 @@ namespace MonitorTools.Engine
                     try { locked = mutex.WaitOne(5000); } catch (AbandonedMutexException) { locked = true; }
                     if (!locked) throw new TimeoutException("Another process is saving profiles. Try again.");
                     File.WriteAllText(staged, Json().Serialize(config), new UTF8Encoding(false));
-                    if (File.Exists(path)) File.Replace(staged, path, path + "." + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N") + ".bak");
+                    if (File.Exists(path))
+                    {
+                        File.Replace(staged, path, path + "." + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N") + ".bak");
+                        PruneBackups(path);
+                    }
                     else File.Move(staged, path);
                 }
                 finally
@@ -138,6 +142,27 @@ namespace MonitorTools.Engine
                     if (locked) mutex.ReleaseMutex();
                 }
             }
+        }
+
+        internal const int RetainedBackups = 20;
+
+        // Called with the config mutex held. Only timestamped backups written by Save for this exact
+        // file are candidates; pruning is best effort and never fails or rolls back the save.
+        private static void PruneBackups(string path)
+        {
+            try
+            {
+                var owned = new Regex("^" + Regex.Escape(Path.GetFileName(path)) + @"\.\d{8}-\d{6}-[0-9a-f]{32}\.bak$", RegexOptions.IgnoreCase);
+                var backups = new List<string>();
+                foreach (string file in Directory.GetFiles(Path.GetDirectoryName(path)))
+                    if (owned.IsMatch(Path.GetFileName(file))) backups.Add(file);
+                backups.Sort(delegate(string left, string right) { return String.CompareOrdinal(Path.GetFileName(right), Path.GetFileName(left)); });
+                for (int i = RetainedBackups; i < backups.Count; i++)
+                {
+                    try { File.Delete(backups[i]); } catch { }
+                }
+            }
+            catch { }
         }
     }
 }

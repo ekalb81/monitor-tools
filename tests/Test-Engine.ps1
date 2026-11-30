@@ -19,6 +19,20 @@ function Assert-Throws {
     catch { if ($_.Exception.Message -notlike $Pattern) { throw }; return }
     throw "Expected an error matching '$Pattern'."
 }
+# Operation log names embed a UTC timestamp whose resolution is coarser than one operation on
+# Windows PowerShell 5.1, so two records can share it and the random GUID decides name order.
+# Identify the record an operation wrote by the files that appeared, never by name order.
+function Get-OperationLogNames {
+    $directory = $env:MONITOR_TOOLS_LOG_DIRECTORY
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) { return @() }
+    return @(Get-ChildItem -LiteralPath $directory -Filter 'operation-*.json' -File | ForEach-Object { $_.Name })
+}
+function Read-NewOperationRecord {
+    param([string[]]$NamesBefore)
+    $added = @(Get-OperationLogNames | Where-Object { @($NamesBefore) -notcontains $_ })
+    Assert-Equal $added.Count 1 'Exactly one operation log record is written by the operation under test'
+    return Get-Content -LiteralPath (Join-Path $env:MONITOR_TOOLS_LOG_DIRECTORY $added[0]) -Raw | ConvertFrom-Json
+}
 function Assert-Released {
     Assert-Equal ([MockDdcCiForTests]::Released -join ',') ([MockDdcCiForTests]::Acquired -join ',') 'Every acquired handle must be released'
 }
@@ -28,6 +42,17 @@ $tokens = $null; $parseErrors = $null
 Assert-Equal @($parseErrors).Count 0 'Engine parse errors'
 
 . $commonPath
+# Every shipped example (the installer payload includes examples/) must remain a valid configuration.
+foreach ($exampleFile in @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'examples') -Filter '*.json' -File)) {
+    $exampleConfig = [IO.File]::ReadAllText($exampleFile.FullName) | ConvertFrom-Json
+    Assert-True (Test-MonitorToolsConfig $exampleConfig) "$($exampleFile.Name) must pass configuration validation"
+}
+$schema2Example = [IO.File]::ReadAllText((Join-Path $repoRoot 'examples\schema-2-placeholder-ids.json')) | ConvertFrom-Json
+Assert-Equal $schema2Example.schemaVersion 2 'Schema-2 example version'
+foreach ($placeholderId in @($schema2Example.monitors.PSObject.Properties.Name)) {
+    Assert-True ($placeholderId -match '^id-[0-9a-f]{20}$') "Schema-2 example monitor key '$placeholderId' must have the stable ID shape"
+}
+Write-Output 'PASS: shipped example configurations are valid'
 Add-Type -Path (Join-Path $PSScriptRoot "MockDdcCi.cs")
 $rawSource = [IO.File]::ReadAllText($switchPath)
 if (-not $rawSource.Contains('public static class DdcCiNativeV3') -or -not $rawSource.Contains('public static class MonitorIdentityNativeV1')) { throw 'Mock injection markers changed; refusing to run engine tests.' }
@@ -162,11 +187,11 @@ try {
 
     [MockDdcCiForTests]::Reset(3)
     [MockDdcCiForTests]::FailWriteOn = 2
+    $logNamesBefore = @(Get-OperationLogNames)
     Assert-Throws { & $engine -SetAll hdmi1 -ConfigPath $sceneConfig -PassThru } '*completed with 1 failure*'
     Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '1:96:17,3:96:17' 'A permanent failure must not prevent later planned writes'
     Assert-Released
-    $latestLog = @(Get-ChildItem -LiteralPath $env:MONITOR_TOOLS_LOG_DIRECTORY -Filter 'operation-*.json' | Sort-Object Name -Descending)[0]
-    $record = Get-Content -LiteralPath $latestLog.FullName -Raw | ConvertFrom-Json
+    $record = Read-NewOperationRecord $logNamesBefore
     Assert-Equal @($record.Results).Count 3 'Partial results are retained in the operation log'
     Assert-Equal $record.Succeeded $false 'Partial operation log status'
     Write-Output 'PASS: bounded transient retries and complete partial-failure records'
@@ -189,11 +214,11 @@ try {
 
     [MockDdcCiForTests]::Reset(1)
     [MockDdcCiForTests]::PermanentFailuresRemaining = 1
+    $logNamesBefore = @(Get-OperationLogNames)
     Assert-Throws { & $engine -TestMonitor $single.StableId -TestInput displayport1 -ReturnInput hdmi1 -ReturnAfterSeconds 3 -ConfigPath $sceneConfig -PassThru } '*completed with 1 failure*'
     Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '1:96:17' 'Return must still be attempted after the test write fails'
     Assert-Released
-    $calibrationLog = @(Get-ChildItem -LiteralPath $env:MONITOR_TOOLS_LOG_DIRECTORY -Filter 'operation-*.json' | Sort-Object Name -Descending)[0]
-    $calibrationRecord = Get-Content -LiteralPath $calibrationLog.FullName -Raw | ConvertFrom-Json
+    $calibrationRecord = Read-NewOperationRecord $logNamesBefore
     Assert-Equal ($calibrationRecord.Results.Phase -join ',') 'Test,Return' 'Failed calibration records both phases'
 
     [MockDdcCiForTests]::Reset(1)

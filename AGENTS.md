@@ -12,12 +12,12 @@ This Windows-only repository switches monitor inputs through DDC/CI:
 - `Install.ps1`, `Repair.ps1`, `Uninstall.ps1`, and `installer/`: installation lifecycle and setup interface.
 - `app/`: tray application, profile editor, hotkeys, and asynchronous worker client.
 - `engine/`: compiled C# control worker, Windows topology and DDC/CI interop, configuration, and diagnostics.
-- `monitor-profiles.json`: legacy examples; new setup writes schema-2 profiles with physical monitor IDs.
+- `monitor-profiles.json`: the maintainer's legacy position-keyed desk mapping and the default configuration in a checkout; new setup writes schema-2 profiles with physical monitor IDs.
 - `monitor-compatibility.json` and `Export-Diagnostics.ps1`: hardware evidence and diagnostic export.
 - `This-PC.cmd`, `Other-PC.cmd`, and `Switch-To-*.cmd`: profile launchers that forward additional arguments.
 - `README.md` and `TESTING-NOTES.md`: usage, hardware findings, and observed test results.
 
-`tests/` holds regression tests; `examples/` has sample profiles; `docs/` preserves hardware notes.
+`tests/` holds regression tests; `examples/` has sample profiles; `docs/` preserves hardware notes; `tools/` has maintenance scripts (documentation check, benchmarks, hotkey probe). The installer payload is built from git-tracked runtime files, `docs/`, and `examples/` only: `git add` a new file before building if it should ship, and never add `tests/`, `tools/`, or contributor files to the payload.
 
 ## Build, Test, and Development Commands
 
@@ -43,7 +43,9 @@ Preserve strict mode, terminating errors, `ShouldProcess` checks for script writ
 
 Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-AllTests.ps1 -IncludeExecutable` after building, and `pwsh -NoProfile -File .\tests\Run-AllTests.ps1`. Suites run in separate processes with mock hardware and isolated installation paths. No external framework or coverage threshold applies. Add regression cases to the relevant suite; test ambiguous identities, partial failures, and previews before hardware checks. Repeated invocation must not cause `Add-Type` collisions.
 
-Test both engines when changing shared behavior: IDs, aliases, scenes, retries, and partial results must agree. Worker tests cover queuing, process lifetime, and recovery without real monitor writes. Executable tests include nine visual baselines. Inspect `build/visual-tests/index.html`; update screenshots only for reviewed UI changes using `tests/Test-Visual.ps1 -UpdateBaselines`. See `tests/visual/README.md` for rendering limits.
+Test both engines when changing shared behavior: IDs, aliases, scenes, retries, and partial results must agree. Worker tests cover queuing, process lifetime, and recovery without real monitor writes. Executable tests include nine visual baselines. Inspect `build/visual-tests/index.html`; update screenshots only for reviewed UI changes using `tests/Test-Visual.ps1 -UpdateBaselines`. The baselines assume ClearType: with any other font-smoothing setting a local run checks layout only and reports the pixel comparison as skipped, which is not a pixel-verified pass. CI and `-RequirePixelComparison` always compare. See `tests/visual/README.md` for rendering limits.
+
+The worker reads requests over redirected standard input. A parent with a UTF-8 console (`chcp 65001`) makes .NET Framework send a byte-order mark first, so worker and transport tests also run under that code page; keep them passing under both 437 and 65001. Do not identify a test's own output by file-name order: operation-log names share a timestamp when written within one clock step. Run `tools/Check-Documentation.ps1` after editing Markdown.
 
 Record hardware, commands, and visible outcomes in `TESTING-NOTES.md`. Immediate input readback can be misleading; preserve the documented right-monitor `0x05` quirk unless new hardware evidence supports changing it.
 

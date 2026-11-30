@@ -8,7 +8,7 @@ $suites = @('Run-Tests.ps1', 'Test-Engine.ps1', 'Test-Common.ps1', 'WorkerLifecy
 if ($IncludeExecutable) {
     if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Executable reflection tests require Windows PowerShell 5.1.' }
     $suites += @('Test-CompiledEngine.ps1', 'Test-Topology.ps1', 'Test-WorkerClient.ps1', 'Test-WorkerService.ps1',
-        'Test-Interface.ps1', 'Test-InterfaceBehavior.ps1', 'Test-HotkeyRecovery.ps1', 'Test-Executable.ps1', 'Test-Package.ps1', 'Test-Visual.ps1')
+        'Test-Interface.ps1', 'Test-InterfaceBehavior.ps1', 'Test-SetupBehavior.ps1', 'Test-HotkeyRecovery.ps1', 'Test-Executable.ps1', 'Test-Package.ps1', 'Test-Visual.ps1')
 }
 $testLogs = Join-Path ([IO.Path]::GetTempPath()) ('monitor-tools-suite-' + [Guid]::NewGuid().ToString('N'))
 $previousLogs = $env:MONITOR_TOOLS_LOG_DIRECTORY

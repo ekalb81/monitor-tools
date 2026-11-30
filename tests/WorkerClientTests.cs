@@ -18,8 +18,11 @@ internal static class WorkerClientTests
             TestWorkerFailurePreservesPayload();
             TestWorkerStartUsesRequestTimeout();
             TestOversizedRequestRejectedBeforeStart();
-            if (args.Length == 2 && args[0] == "--transport") TestProductionTransport(args[1]);
-            Console.WriteLine("PASS: persistent worker priority, scan coalescing, timeout, crash recovery, and no replay");
+            TestDeadIdleWorkerIsReplaced();
+            bool utf8Console = args.Length == 3 && args[2] == "--utf8-console";
+            if ((args.Length == 2 || utf8Console) && args[0] == "--transport") TestProductionTransport(args[1], utf8Console);
+            Console.WriteLine("PASS: persistent worker priority, scan coalescing, timeout, crash recovery, idle-exit replacement, and no replay" +
+                (utf8Console ? " (UTF-8 parent console)" : ""));
             return 0;
         }
         catch (Exception error)
@@ -29,8 +32,13 @@ internal static class WorkerClientTests
         }
     }
 
-    private static void TestProductionTransport(string root)
+    private static void TestProductionTransport(string root, bool utf8Console)
     {
+        // Process.Start writes Console.InputEncoding's preamble into a redirected stdin pipe.
+        // Under code page 65001 that is a UTF-8 BOM ahead of the first request frame.
+        if (utf8Console)
+            Assert(Console.InputEncoding.CodePage == 65001 && Console.InputEncoding.GetPreamble().Length == 3,
+                "The UTF-8 console transport run must start with a BOM-emitting console input encoding.");
         using (WorkerClient client = new WorkerClient(root))
         {
             string payload = client.InvokeAsync(Request("ping"), 3000).GetAwaiter().GetResult();
@@ -163,6 +171,33 @@ internal static class WorkerClientTests
         }
     }
 
+    private static void TestDeadIdleWorkerIsReplaced()
+    {
+        FakeConnection exited = new FakeConnection();
+        FakeConnection replacement = new FakeConnection();
+        FakeFactory factory = new FakeFactory(exited, replacement);
+        using (WorkerClient client = new WorkerClient("C:\\monitor-tools-test", factory))
+        {
+            Task<string> first = client.InvokeAsync(Request("ping"), 3000);
+            exited.WaitForWrites(1);
+            exited.Complete(0, true, "pong", null);
+            Assert(first.GetAwaiter().GetResult() == "pong", "The first request must use the first worker.");
+
+            exited.Exited = true;
+            string observed = null;
+            client.IdleExitObserved = delegate(string detail) { observed = detail; };
+            Task<string> next = client.InvokeAsync(Request("profile"), 3000);
+            replacement.WaitForWrites(1);
+            Assert(replacement.ActionAt(0) == "profile", "The replacement worker must receive the new request.");
+            replacement.Complete(0, true, "switched", null);
+            Assert(next.GetAwaiter().GetResult() == "switched", "A worker that exited while idle must be replaced transparently.");
+            Assert(factory.StartCount == 2, "Exactly one replacement worker should start after an idle exit.");
+            Assert(exited.WriteCount == 1, "A worker that exited while idle must not receive the next request.");
+            Assert(exited.Disposed, "A worker that exited while idle must be released.");
+            Assert(observed == "fake worker detail", "The exited worker's error text must be reported, not discarded.");
+        }
+    }
+
     private static Dictionary<string, object> Request(string action)
     {
         return new Dictionary<string, object> { { "action", action } };
@@ -221,12 +256,16 @@ internal static class WorkerClientTests
         private readonly AutoResetEvent wrote = new AutoResetEvent(false);
         private int reads;
         internal bool Killed;
+        internal volatile bool Exited;
+        internal volatile bool Disposed;
 
         internal int WriteCount { get { lock (gate) { return exchanges.Count; } } }
         public string ErrorText { get { return "fake worker detail"; } }
+        public bool HasExited { get { return Exited; } }
 
         public Task WriteLineAsync(string line)
         {
+            if (Exited) throw new System.IO.IOException("The fake worker pipe is closed.");
             Dictionary<string, object> request = Json.Deserialize<Dictionary<string, object>>(line);
             lock (gate)
             {
@@ -272,7 +311,7 @@ internal static class WorkerClientTests
         }
 
         public void Kill() { Killed = true; }
-        public void Dispose() { wrote.Dispose(); }
+        public void Dispose() { Disposed = true; }
     }
 }
 
@@ -286,6 +325,8 @@ internal static class WorkerStub
         string line;
         while ((line = Console.ReadLine()) != null)
         {
+            // Like the real worker, ignore the BOM a UTF-8 parent console writes ahead of the first request.
+            line = line.TrimStart((char)0xFEFF);
             Dictionary<string, object> request = json.Deserialize<Dictionary<string, object>>(line);
             string id = Convert.ToString(request["id"]);
             string action = Convert.ToString(request["action"]);

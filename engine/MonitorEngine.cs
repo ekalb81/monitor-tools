@@ -176,6 +176,14 @@ namespace MonitorTools.Engine
         internal object Volume;
     }
 
+    // What the configuration recorded about a bound monitor when it was set up.
+    internal sealed class SavedIdentity
+    {
+        internal string Serial;
+        internal string Model;
+        internal string IdentityStatus;
+    }
+
     internal sealed class MonitorOperation
     {
         internal MonitorRecord Monitor;
@@ -265,8 +273,9 @@ namespace MonitorTools.Engine
 
                 string profile = GetString(request, "profile");
                 string monitorId = GetOptionalString(request, "monitorId");
-                List<MonitorAssignment> assignments = ReadProfile(configPath, profile);
-                List<MonitorOperation> plan = BuildPlan(inventory, assignments, monitorId, profile);
+                Dictionary<string, SavedIdentity> saved;
+                List<MonitorAssignment> assignments = ReadProfile(configPath, profile, out saved);
+                List<MonitorOperation> plan = BuildPlan(inventory, assignments, monitorId, profile, saved);
                 return json.Serialize(ApplyPlan(plan));
             }
             catch (Exception error)
@@ -351,19 +360,20 @@ namespace MonitorTools.Engine
         }
 
         private List<MonitorOperation> BuildPlan(List<MonitorRecord> inventory, List<MonitorAssignment> assignments,
-            string filterMonitorId, string profile)
+            string filterMonitorId, string profile, Dictionary<string, SavedIdentity> saved)
         {
-            MonitorRecord filter = String.IsNullOrWhiteSpace(filterMonitorId) ? null : ResolveTarget(inventory, filterMonitorId);
+            MonitorRecord filter = String.IsNullOrWhiteSpace(filterMonitorId) ? null : ResolveTarget(inventory, filterMonitorId, saved);
             List<KeyValuePair<MonitorRecord, MonitorAssignment>> resolved = new List<KeyValuePair<MonitorRecord, MonitorAssignment>>();
             foreach (MonitorAssignment assignment in assignments)
             {
                 if (filter != null && !String.Equals(assignment.Target, "all", StringComparison.OrdinalIgnoreCase) &&
+                    !String.Equals(assignment.Target, filterMonitorId, StringComparison.OrdinalIgnoreCase) &&
                     !String.Equals(assignment.Target, filter.StableId, StringComparison.OrdinalIgnoreCase) &&
                     !String.Equals(assignment.Target, filter.Index.ToString(CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase) &&
                     !String.Equals(assignment.Target, filter.Position, StringComparison.OrdinalIgnoreCase)) continue;
                 IEnumerable<MonitorRecord> targets = String.Equals(assignment.Target, "all", StringComparison.OrdinalIgnoreCase)
                     ? (filter == null ? (IEnumerable<MonitorRecord>)inventory : new[] { filter })
-                    : new[] { ResolveTarget(inventory, assignment.Target) };
+                    : new[] { ResolveTarget(inventory, assignment.Target, saved) };
                 foreach (MonitorRecord monitor in targets) resolved.Add(new KeyValuePair<MonitorRecord, MonitorAssignment>(monitor, assignment));
             }
             if (filter != null && resolved.Count == 0)
@@ -409,8 +419,9 @@ namespace MonitorTools.Engine
             });
         }
 
-        private List<MonitorAssignment> ReadProfile(string configPath, string selectedProfile)
+        private List<MonitorAssignment> ReadProfile(string configPath, string selectedProfile, out Dictionary<string, SavedIdentity> saved)
         {
+            saved = new Dictionary<string, SavedIdentity>(StringComparer.OrdinalIgnoreCase);
             if (String.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath))
                 throw new InvalidOperationException("Profile file '" + configPath + "' was not found.");
             if (String.IsNullOrWhiteSpace(selectedProfile) || !Regex.IsMatch(selectedProfile, "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"))
@@ -424,6 +435,23 @@ namespace MonitorTools.Engine
             Dictionary<string, object> settings;
             if (!TryGetValue(profiles, selectedProfile, out settingsValue) || (settings = settingsValue as Dictionary<string, object>) == null)
                 throw new InvalidOperationException("Profile '" + selectedProfile + "' was not found. Available profiles: " + String.Join(", ", profiles.Keys.ToArray()));
+            object monitorsValue;
+            Dictionary<string, object> monitors;
+            if (TryGetValue(config, "monitors", out monitorsValue) && (monitors = monitorsValue as Dictionary<string, object>) != null)
+            {
+                foreach (KeyValuePair<string, object> entry in monitors)
+                {
+                    Dictionary<string, object> details = entry.Value as Dictionary<string, object>;
+                    if (details == null) continue;
+                    object serial, model, status;
+                    TryGetValue(details, "serial", out serial);
+                    TryGetValue(details, "model", out model);
+                    TryGetValue(details, "identityStatus", out status);
+                    saved[entry.Key] = new SavedIdentity {
+                        Serial = serial as string, Model = model as string, IdentityStatus = status as string
+                    };
+                }
+            }
 
             List<MonitorAssignment> assignments = new List<MonitorAssignment>();
             foreach (KeyValuePair<string, object> property in settings)
@@ -452,7 +480,7 @@ namespace MonitorTools.Engine
             return assignments;
         }
 
-        private static MonitorRecord ResolveTarget(List<MonitorRecord> inventory, string target)
+        private static MonitorRecord ResolveTarget(List<MonitorRecord> inventory, string target, Dictionary<string, SavedIdentity> saved)
         {
             List<MonitorRecord> matches = inventory.Where(delegate(MonitorRecord item) {
                 return String.Equals(item.StableId, target, StringComparison.OrdinalIgnoreCase);
@@ -463,10 +491,33 @@ namespace MonitorTools.Engine
             if (matches.Count == 0)
                 matches = inventory.Where(delegate(MonitorRecord item) { return String.Equals(item.Position, target, StringComparison.OrdinalIgnoreCase); }).ToList();
             if (matches.Count == 0)
+                matches = FindBySavedSerial(inventory, target, saved);
+            if (matches.Count == 0)
                 throw new InvalidOperationException("Monitor target '" + target + "' was not found. List monitors to see active stable IDs, indexes, and positions.");
             if (matches.Count > 1 || String.Equals(matches[0].IdentityStatus, "ambiguous", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Monitor target '" + target + "' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted.");
             return matches[0];
+        }
+
+        // Some monitors report a different EDID product code after a firmware update or a
+        // settings or port change, which changes the stable ID while the serial stays the same.
+        // A saved EDID serial (and model, when recorded) then identifies the monitor, unless
+        // the configuration already binds that monitor's current ID to a saved entry of its own.
+        private static List<MonitorRecord> FindBySavedSerial(List<MonitorRecord> inventory, string target, Dictionary<string, SavedIdentity> saved)
+        {
+            List<MonitorRecord> none = new List<MonitorRecord>();
+            SavedIdentity identity;
+            if (saved == null || !saved.TryGetValue(target, out identity)) return none;
+            if (!String.Equals(identity.IdentityStatus, "edid-serial", StringComparison.OrdinalIgnoreCase) || String.IsNullOrWhiteSpace(identity.Serial)) return none;
+            string serial = identity.Serial.Trim();
+            string model = String.IsNullOrWhiteSpace(identity.Model) ? null : identity.Model.Trim();
+            return inventory.Where(delegate(MonitorRecord item) {
+                return !String.IsNullOrWhiteSpace(item.Serial)
+                    && String.Equals(item.Serial.Trim(), serial, StringComparison.OrdinalIgnoreCase)
+                    && (model == null || String.Equals((item.Model ?? "").Trim(), model, StringComparison.OrdinalIgnoreCase))
+                    && (String.Equals(item.IdentityStatus, "edid-serial", StringComparison.OrdinalIgnoreCase) || String.Equals(item.IdentityStatus, "ambiguous", StringComparison.OrdinalIgnoreCase))
+                    && !saved.ContainsKey(item.StableId ?? "");
+            }).ToList();
         }
 
         private static void NormalizeInventory(List<MonitorRecord> inventory)

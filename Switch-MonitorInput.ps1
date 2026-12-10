@@ -296,11 +296,28 @@ function Close-PhysicalMonitorInventory {
     param([object[]]$Inventory)
     foreach ($monitor in $Inventory) { if ($null -ne $monitor.Handle -and $monitor.Handle -ne [IntPtr]::Zero) { [DdcCiNativeV3]::DestroyPhysicalMonitor($monitor.Handle) | Out-Null } }
 }
+function Find-MonitorBySavedSerial {
+    # Some monitors report a different EDID product code after a firmware update or a settings or
+    # port change, which changes the stable ID while the serial stays the same. A saved EDID serial
+    # (and model, when recorded) then identifies the monitor, unless the configuration already binds
+    # that monitor's current ID to a saved entry of its own. Must agree with the compiled engine.
+    param([object[]]$Inventory, [string]$Target, [hashtable]$SavedIdentities)
+    if ($null -eq $SavedIdentities -or -not $SavedIdentities.ContainsKey($Target)) { return }
+    $saved = $SavedIdentities[$Target]
+    if ($saved.IdentityStatus -ine 'edid-serial' -or [string]::IsNullOrWhiteSpace($saved.Serial)) { return }
+    $serial = $saved.Serial.Trim(); $model = if ([string]::IsNullOrWhiteSpace($saved.Model)) { $null } else { $saved.Model.Trim() }
+    $Inventory | Where-Object {
+        -not [string]::IsNullOrWhiteSpace($_.Serial) -and $_.Serial.Trim() -ieq $serial -and
+        ($null -eq $model -or ([string]$_.Model).Trim() -ieq $model) -and
+        @('edid-serial', 'ambiguous') -icontains $_.IdentityStatus -and -not $SavedIdentities.ContainsKey([string]$_.StableId)
+    }
+}
 function Resolve-MonitorTarget {
-    param([object[]]$Inventory, [Parameter(Mandatory = $true)][string]$Target)
+    param([object[]]$Inventory, [Parameter(Mandatory = $true)][string]$Target, [hashtable]$SavedIdentities)
     $matches = @($Inventory | Where-Object { $_.StableId -ieq $Target })
     if ($matches.Count -eq 0 -and $Target -match '^\d+$') { $matches = @($Inventory | Where-Object { $_.Index -eq [int]$Target }) }
     if ($matches.Count -eq 0) { $matches = @($Inventory | Where-Object { $_.Position -ieq $Target }) }
+    if ($matches.Count -eq 0) { $matches = @(Find-MonitorBySavedSerial $Inventory $Target $SavedIdentities) }
     if ($matches.Count -eq 0) { throw "Monitor target '$Target' was not found. Run with -List -PassThru to see active stable IDs, indexes, and positions." }
     if ($matches.Count -gt 1 -or $matches[0].IdentityStatus -eq "ambiguous") { throw "Monitor target '$Target' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted." }
     return $matches[0]
@@ -311,11 +328,31 @@ function ConvertTo-Percent {
     if ($null -eq $Value -or -not [int]::TryParse([string]$Value, [ref]$number) -or $number -lt 0 -or $number -gt 100) { throw "$Name must be a whole number from 0 through 100." }
     return $number
 }
-function Get-AssignmentsFromProfile {
-    param([string]$SelectedProfile, [string]$SelectedConfigPath)
+function Read-ProfileConfiguration {
+    param([string]$SelectedConfigPath)
     if (-not (Test-Path -LiteralPath $SelectedConfigPath -PathType Leaf)) { throw "Profile file '$SelectedConfigPath' was not found." }
-    $config = if (Get-Command Read-MonitorToolsConfig -ErrorAction SilentlyContinue) { Read-MonitorToolsConfig -Path $SelectedConfigPath }
-        else { Get-Content -LiteralPath $SelectedConfigPath -Raw | ConvertFrom-Json }
+    if (Get-Command Read-MonitorToolsConfig -ErrorAction SilentlyContinue) { return Read-MonitorToolsConfig -Path $SelectedConfigPath }
+    return Get-Content -LiteralPath $SelectedConfigPath -Raw | ConvertFrom-Json
+}
+function Get-SavedIdentitiesFromConfig {
+    param($Config)
+    $saved = @{}
+    $monitors = Get-JsonPropertyValue $Config "monitors"
+    if ($null -eq $monitors -or $monitors -isnot [pscustomobject]) { return $saved }
+    foreach ($entry in $monitors.PSObject.Properties) {
+        if ($entry.Value -isnot [pscustomobject]) { continue }
+        $serial = Get-JsonPropertyValue $entry.Value "serial"; $model = Get-JsonPropertyValue $entry.Value "model"; $status = Get-JsonPropertyValue $entry.Value "identityStatus"
+        $saved[$entry.Name] = [pscustomobject]@{
+            Serial = if ($serial -is [string]) { $serial } else { $null }
+            Model = if ($model -is [string]) { $model } else { $null }
+            IdentityStatus = if ($status -is [string]) { $status } else { $null }
+        }
+    }
+    return $saved
+}
+function Get-AssignmentsFromProfile {
+    param([string]$SelectedProfile, [string]$SelectedConfigPath, $Config)
+    $config = if ($null -ne $Config) { $Config } else { Read-ProfileConfiguration $SelectedConfigPath }
     $profiles = Get-JsonPropertyValue $config "profiles"
     if ($null -eq $profiles) { throw "Profile file '$SelectedConfigPath' does not contain a 'profiles' object." }
     $settings = Get-JsonPropertyValue $profiles $SelectedProfile
@@ -339,15 +376,15 @@ function Get-AssignmentsFromArguments {
     })
 }
 function New-MonitorPlan {
-    param([object[]]$Inventory, [object[]]$Assignments, [string]$FilterMonitorId)
+    param([object[]]$Inventory, [object[]]$Assignments, [string]$FilterMonitorId, [hashtable]$SavedIdentities)
     $filterMonitor = $null
-    if (-not [string]::IsNullOrWhiteSpace($FilterMonitorId)) { $filterMonitor = Resolve-MonitorTarget $Inventory $FilterMonitorId }
+    if (-not [string]::IsNullOrWhiteSpace($FilterMonitorId)) { $filterMonitor = Resolve-MonitorTarget $Inventory $FilterMonitorId $SavedIdentities }
     $resolved = @(foreach ($assignment in $Assignments) {
-        if ($null -ne $filterMonitor -and $assignment.Target -ne "all" -and
+        if ($null -ne $filterMonitor -and $assignment.Target -ne "all" -and $assignment.Target -ine $FilterMonitorId -and
             $assignment.Target -ine $filterMonitor.StableId -and $assignment.Target -ine [string]$filterMonitor.Index -and
             $assignment.Target -ine $filterMonitor.Position) { continue }
         $targets = if ($assignment.Target -eq "all") { if ($null -ne $filterMonitor) { @($filterMonitor) } else { $Inventory } }
-            else { @(Resolve-MonitorTarget $Inventory $assignment.Target) }
+            else { @(Resolve-MonitorTarget $Inventory $assignment.Target $SavedIdentities) }
         foreach ($monitor in $targets) { [pscustomobject]@{ Monitor = $monitor; Assignment = $assignment } }
     })
     if ($null -ne $filterMonitor -and $resolved.Count -eq 0) { throw "Monitor '$FilterMonitorId' is not included in profile '$Profile'." }
@@ -449,7 +486,8 @@ try {
             $operationResults = @($batch.Results); foreach ($message in $batch.Errors) { $operationErrors.Add($message) }; Write-ResultOutput $operationResults
         }
         "Profile" {
-            $assignments = Get-AssignmentsFromProfile $Profile $ConfigPath; $plan = New-MonitorPlan $inventory $assignments $MonitorId; $batch = Invoke-MonitorPlan $plan $operationId
+            $profileConfig = Read-ProfileConfiguration $ConfigPath; $savedIdentities = Get-SavedIdentitiesFromConfig $profileConfig
+            $assignments = Get-AssignmentsFromProfile $Profile $ConfigPath $profileConfig; $plan = New-MonitorPlan $inventory $assignments $MonitorId $savedIdentities; $batch = Invoke-MonitorPlan $plan $operationId
             $operationResults = @($batch.Results); foreach ($message in $batch.Errors) { $operationErrors.Add($message) }; Write-ResultOutput $operationResults
         }
         "Test" {
@@ -466,10 +504,11 @@ try {
         "TestProfile" {
             # Both plans are completely resolved before the first write so an
             # invalid return profile cannot strand monitors on the test inputs.
-            $testAssignments = Get-AssignmentsFromProfile $TestProfile $ConfigPath
-            $returnAssignments = Get-AssignmentsFromProfile $ReturnProfile $ConfigPath
-            $testPlan = New-MonitorPlan $inventory $testAssignments
-            $returnPlan = New-MonitorPlan $inventory $returnAssignments
+            $profileConfig = Read-ProfileConfiguration $ConfigPath; $savedIdentities = Get-SavedIdentitiesFromConfig $profileConfig
+            $testAssignments = Get-AssignmentsFromProfile $TestProfile $ConfigPath $profileConfig
+            $returnAssignments = Get-AssignmentsFromProfile $ReturnProfile $ConfigPath $profileConfig
+            $testPlan = New-MonitorPlan $inventory $testAssignments -SavedIdentities $savedIdentities
+            $returnPlan = New-MonitorPlan $inventory $returnAssignments -SavedIdentities $savedIdentities
             if ($testPlan.Count -eq 0) { throw "Test profile '$TestProfile' does not contain any monitor operations." }
             foreach ($testOperation in $testPlan) {
                 $covered = @($returnPlan | Where-Object {

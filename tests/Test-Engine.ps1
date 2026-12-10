@@ -128,6 +128,53 @@ try {
     Assert-Released
     Write-Output 'PASS: stable-key profiles, arbitrary names, scenes, and selected retries'
 
+    # A saved ID whose EDID product code changed still resolves through its saved serial and model.
+    $staleId = 'id-11111111111111111111'
+    function New-SerialFallbackConfig {
+        param([string]$Name, [hashtable]$Monitors)
+        $path = Join-Path $testRoot "$Name.json"
+        $monitorEntries = [ordered]@{}
+        foreach ($key in $Monitors.Keys) { $monitorEntries[$key] = $Monitors[$key] }
+        Save-MonitorToolsConfig -Config ([ordered]@{ schemaVersion = 2; profiles = [ordered]@{ desk = [ordered]@{ $staleId = 'hdmi1' } }; monitors = $monitorEntries }) -Path $path
+        return $path
+    }
+    $serialConfig = New-SerialFallbackConfig 'serial-fallback' @{ $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Mock Model 2'; identityStatus = 'edid-serial' } }
+    [MockDdcCiForTests]::Reset(2)
+    $fallback = @(& $engine -Profile desk -ConfigPath $serialConfig -PassThru)
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '2:96:17' 'A changed stable ID resolves by saved serial'
+    Assert-Equal $fallback[0].StableId $ids[1] 'Serial fallback reports the live stable ID'
+    Assert-Released
+    [MockDdcCiForTests]::Reset(2)
+    & $engine -Profile desk -MonitorId $staleId -ConfigPath $serialConfig -PassThru | Out-Null
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '2:96:17' 'A selected retry by the saved ID uses the serial fallback'
+    Assert-Released
+
+    $refusals = [ordered]@{
+        'serial-model-mismatch' = @{ $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Other Model'; identityStatus = 'edid-serial' } }
+        'serial-connection-fallback' = @{ $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Mock Model 2'; identityStatus = 'connection-fallback' } }
+        'serial-live-id-bound' = @{
+            $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Mock Model 2'; identityStatus = 'edid-serial' }
+            $ids[1] = [ordered]@{ serial = 'SERIAL-2'; model = 'Mock Model 2'; identityStatus = 'edid-serial' }
+        }
+        'serial-unknown' = @{ $staleId = [ordered]@{ serial = 'SERIAL-9'; model = 'Mock Model 9'; identityStatus = 'edid-serial' } }
+    }
+    foreach ($case in $refusals.Keys) {
+        $refusalConfig = New-SerialFallbackConfig $case $refusals[$case]
+        [MockDdcCiForTests]::Reset(2)
+        Assert-Throws { & $engine -Profile desk -ConfigPath $refusalConfig -PassThru } '*was not found*'
+        Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 "Serial fallback refused for $case"
+        Assert-Released
+    }
+
+    [MockMonitorIdentityForTests]::DuplicateIdentity = $true
+    $sharedConfig = New-SerialFallbackConfig 'serial-shared' @{ $staleId = [ordered]@{ serial = 'SERIAL-shared'; model = 'Mock Model shared'; identityStatus = 'edid-serial' } }
+    [MockDdcCiForTests]::Reset(2)
+    Assert-Throws { & $engine -Profile desk -ConfigPath $sharedConfig -PassThru } '*is ambiguous*'
+    Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'A serial shared by two live monitors fails closed'
+    Assert-Released
+    [MockMonitorIdentityForTests]::DuplicateIdentity = $false
+    Write-Output 'PASS: saved serials resolve changed stable IDs and fail closed otherwise'
+
     function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) }
     foreach ($count in @(2, 3)) {
         [MockDdcCiForTests]::Reset($count)

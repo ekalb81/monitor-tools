@@ -1,6 +1,14 @@
 # Session handoff
 
-Recorded September 21, 2026 and updated November 30, 2026. This captures the September 15–17 implementation and hardware investigation, the subsequent documentation review, and the November 30 code review and fixes. Hardware observations are dated evidence, not a fresh inspection of the installed application.
+Recorded September 21, 2026 and updated December 9, 2026. This captures the September 15–17 implementation and hardware investigation, the subsequent documentation review, the November 30 code review and fixes, and the December 9 identity fix. Hardware observations are dated evidence, not a fresh inspection of the installed application.
+
+## December 9, 2026 changed monitor IDs
+
+A tray hotkey failed with `Monitor target 'id-a600674df9a084734af5' was not found`. The installed build is `2.1.0`, installed November 30 according to `install-manifest.json`. Read-only listing showed that the left and right G60SD monitors now report EDID product codes `75D2` and `75C9` instead of the saved `75C2`, with unchanged serials (`HNAY501078`, `HNAY702407`). The stable ID hashes manufacturer, product code, and serial, so both IDs changed. The center monitor (`75CB`) kept its ID. The left monitor also moved from adapter instance `25eeb2d0` to `1cf8e02`, which suggests a cable or port change; the cause of the product-code change was not established.
+
+- The installed configuration was remapped to the new IDs (`id-c99d0957eceeb5072dee` left, `id-9be5868e441b38983759` right) through `Save-MonitorToolsConfig`, which kept a timestamped backup. A `-WhatIf` preview of `other-pc` resolved all three monitors. No input was switched.
+- Both engines now fall back to the saved `monitors` entry when a profile's ID is not connected: a live monitor with the same EDID serial (and model, when saved) is used if exactly one matches and its current ID is not already bound to a saved entry. Two live matches fail as ambiguous. Connection-fallback identities never use this path. Stable ID material is unchanged.
+- The fix is built and tested but **not installed**. Setup does not use the serial fallback; it looks up a monitor's saved inputs by its live ID or position.
 
 ## November 30, 2026 review and fixes
 

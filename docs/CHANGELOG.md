@@ -24,6 +24,7 @@ These entries describe work on `main` through `c9c779e`, which holds the Novembe
 - Prevented an installation from overwriting profiles changed while setup was open.
 - Stopped the installed tray and worker by exact paths, handling process-exit races while retaining genuine failures.
 - Redacted known diagnostic identifiers case-insensitively while retaining anonymous monitor/profile relationships.
+- A profile no longer fails with "Monitor target ... was not found" when a monitor starts reporting a different EDID product code, as some Samsung G60SD monitors did on December 9, 2026. Both engines fall back to the monitor's saved EDID serial and model when exactly one connected monitor matches and its current ID is not bound to another saved entry.
 
 ### Review fixes (November 30, 2026)
 

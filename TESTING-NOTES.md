@@ -2,6 +2,12 @@
 
 This file captures the important observed behaviors from interactive testing so they are not lost.
 
+## Changed EDID product codes (December 9, 2026)
+
+- Hardware: three Samsung Odyssey G60SD monitors on Twingo. `Switch-MonitorInput.ps1 -List` reported product codes `75D2` (left, serial `HNAY501078`) and `75C9` (right, serial `HNAY702407`); the saved configuration recorded `75C2` for both. Center (`75CB`, `HNAX803458`) was unchanged. The changed product codes produced new stable IDs, and the `other-pc` hotkey failed with "Monitor target ... was not found" before any write.
+- After remapping the installed configuration, `Switch-MonitorInput.ps1 -Profile other-pc -ConfigPath <installed config> -WhatIf` resolved all three monitors. No physical switch was performed. The right monitor's calibration is still `untested`.
+- Saved-serial fallback tests passed in both engines (`Test-Engine.ps1` on Windows PowerShell 5.1.26100.9818 and PowerShell 7.6.10; `Test-CompiledEngine.ps1`). `Build-Setup.ps1`, `Run-AllTests.ps1 -IncludeExecutable` on 5.1, and `Run-AllTests.ps1` on 7.6.10 passed.
+
 ## Review fixes (November 30, 2026)
 
 No physical switching was performed in this session, and nothing was installed. All results below are software tests with mock hardware and isolated installation paths. The [session handoff](docs/SESSION-HANDOFF.md) has the full account.

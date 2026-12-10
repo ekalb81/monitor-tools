@@ -330,6 +330,66 @@ internal static class EngineWorkerTests
         Assert((bool)response["Success"] && backend.Writes.Count == 1, "A selected-monitor retry must ignore unrelated missing targets.");
     }
 
+    private static string SerialConfig(string monitorsJson)
+    {
+        string path = Path.Combine(testRoot, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(path, "{\"schemaVersion\":2,\"profiles\":{\"other-pc\":{\"id-stale\":\"hdmi1\"}},\"monitors\":" + monitorsJson + "}", new UTF8Encoding(false));
+        return path;
+    }
+
+    private static string SavedMonitor(string serial, string model, string status)
+    {
+        return "{\"serial\":" + Json.Serialize(serial) + ",\"model\":" + Json.Serialize(model) + ",\"identityStatus\":" + Json.Serialize(status) + "}";
+    }
+
+    // Must agree with the saved-serial cases in Test-Engine.ps1.
+    private static void SavedSerialResolvesChangedStableId()
+    {
+        FakeBackend backend = new FakeBackend();
+        backend.Monitors.Add(Monitor(1, "id-one", 0));
+        backend.Monitors.Add(Monitor(2, "id-two", 1920));
+        string config = SerialConfig("{\"id-stale\":" + SavedMonitor("SERIAL2", "Test Panel 2", "edid-serial") + "}");
+        Dictionary<string, object> response = ProfileResponse(new MonitorEngine(backend, delegate(int ignored) { }), config, null);
+        Assert((bool)response["Success"] && backend.Writes.Count == 1 && backend.Writes[0].Handle == new IntPtr(2),
+            "A changed stable ID should resolve by its saved serial. " + Convert.ToString(response["Error"]));
+        Assert(Convert.ToString(((Dictionary<string, object>)Results(response)[0])["StableId"]) == "id-two", "The result should report the live stable ID.");
+
+        FakeBackend filtered = new FakeBackend();
+        filtered.Monitors.Add(Monitor(1, "id-one", 0));
+        filtered.Monitors.Add(Monitor(2, "id-two", 1920));
+        response = ProfileResponse(new MonitorEngine(filtered, delegate(int ignored) { }), config, "id-stale");
+        Assert((bool)response["Success"] && filtered.Writes.Count == 1 && filtered.Writes[0].Handle == new IntPtr(2),
+            "A selected retry by the saved ID should use the serial fallback.");
+
+        string[] refusals = {
+            "{\"id-stale\":" + SavedMonitor("SERIAL2", "Other Model", "edid-serial") + "}",
+            "{\"id-stale\":" + SavedMonitor("SERIAL2", "Test Panel 2", "connection-fallback") + "}",
+            "{\"id-stale\":" + SavedMonitor("SERIAL2", "Test Panel 2", "edid-serial") + ",\"id-two\":" + SavedMonitor("SERIAL2", "Test Panel 2", "edid-serial") + "}",
+            "{\"id-stale\":" + SavedMonitor("SERIAL9", "Test Panel 9", "edid-serial") + "}"
+        };
+        foreach (string monitors in refusals)
+        {
+            FakeBackend refused = new FakeBackend();
+            refused.Monitors.Add(Monitor(1, "id-one", 0));
+            refused.Monitors.Add(Monitor(2, "id-two", 1920));
+            response = ProfileResponse(new MonitorEngine(refused, delegate(int ignored) { }), SerialConfig(monitors), null);
+            Assert(!(bool)response["Success"] && refused.Writes.Count == 0 &&
+                Convert.ToString(response["Error"]).Contains("was not found"), "Serial fallback must be refused for " + monitors);
+        }
+
+        FakeBackend shared = new FakeBackend();
+        MonitorRecord first = Monitor(1, "id-shared", 0);
+        MonitorRecord second = Monitor(2, "id-shared", 1920);
+        first.Serial = second.Serial = "SERIAL-SHARED";
+        first.Model = second.Model = "Shared Panel";
+        shared.Monitors.Add(first);
+        shared.Monitors.Add(second);
+        response = ProfileResponse(new MonitorEngine(shared, delegate(int ignored) { }),
+            SerialConfig("{\"id-stale\":" + SavedMonitor("SERIAL-SHARED", "Shared Panel", "edid-serial") + "}"), null);
+        Assert(!(bool)response["Success"] && shared.Writes.Count == 0 &&
+            Convert.ToString(response["Error"]).Contains("ambiguous"), "A serial shared by two live monitors must fail closed.");
+    }
+
     // Each pair is "spelling=code", where code is what Switch-MonitorInput.ps1 resolves for that spelling.
     private static void HexInputSpellingsMatchScriptEngine(IEnumerable<string> pairs)
     {
@@ -364,6 +424,7 @@ internal static class EngineWorkerTests
             EntirePlanIsValidatedBeforeWrites();
             SceneValuesNormalizeAndPartialResultsSurvive();
             FilterSkipsMissingUnrelatedTargets();
+            SavedSerialResolvesChangedStableId();
             Console.WriteLine("PASS: compiled engine identity, planning, retries, results, and cleanup.");
             return 0;
         }

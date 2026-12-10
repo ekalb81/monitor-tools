@@ -27,6 +27,7 @@ namespace MonitorTools.Engine
             internal IntPtr Handle;
             internal string Description;
             internal string DisplayDevice;
+            internal int Slot;
             internal int Left;
             internal int Top;
             internal int Right;
@@ -45,12 +46,14 @@ namespace MonitorTools.Engine
                 if (!NativeMethods.GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, out count) || count == 0) return true;
                 NativeMethods.PhysicalMonitor[] physical = new NativeMethods.PhysicalMonitor[count];
                 if (!NativeMethods.GetPhysicalMonitorsFromHMONITOR(monitor, count, physical)) return true;
-                foreach (NativeMethods.PhysicalMonitor item in physical)
+                for (int slot = 0; slot < physical.Length; slot++)
                 {
+                    NativeMethods.PhysicalMonitor item = physical[slot];
                     handles.Add(new RawMonitor {
                         Handle = item.hPhysicalMonitor,
                         Description = item.szPhysicalMonitorDescription,
                         DisplayDevice = hasInfo ? info.szDevice : null,
+                        Slot = slot,
                         Left = hasInfo ? info.rcMonitor.Left : 0,
                         Top = hasInfo ? info.rcMonitor.Top : 0,
                         Right = hasInfo ? info.rcMonitor.Right : 0,
@@ -76,7 +79,8 @@ namespace MonitorTools.Engine
                     if (!String.IsNullOrWhiteSpace(raw.DisplayDevice)) topology.TryGetValue(raw.DisplayDevice, out topologyInfo);
                     MonitorIdentity identity = MonitorIdentityReader.GetIdentity(raw.DisplayDevice, raw.Description,
                         topologyInfo == null ? null : topologyInfo.MonitorDevicePath,
-                        topologyInfo == null ? null : topologyInfo.MonitorFriendlyName);
+                        topologyInfo == null ? null : topologyInfo.MonitorFriendlyName,
+                        raw.Slot);
                     string capabilities = includeCapabilities ? GetCapabilities(raw.Handle) : null;
                     uint current = 0;
                     uint maximum = 0;
@@ -359,6 +363,18 @@ namespace MonitorTools.Engine
             return result;
         }
 
+        private sealed class PendingOperation
+        {
+            internal MonitorRecord Monitor;
+            internal string Feature;
+            internal byte VcpCode;
+            internal uint RawValue;
+            internal int Percent;
+            internal bool NeedsRange;
+            internal string Requested;
+            internal string RequestedCode;
+        }
+
         private List<MonitorOperation> BuildPlan(List<MonitorRecord> inventory, List<MonitorAssignment> assignments,
             string filterMonitorId, string profile, Dictionary<string, SavedIdentity> saved)
         {
@@ -370,7 +386,16 @@ namespace MonitorTools.Engine
                     !String.Equals(assignment.Target, filterMonitorId, StringComparison.OrdinalIgnoreCase) &&
                     !String.Equals(assignment.Target, filter.StableId, StringComparison.OrdinalIgnoreCase) &&
                     !String.Equals(assignment.Target, filter.Index.ToString(CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase) &&
-                    !String.Equals(assignment.Target, filter.Position, StringComparison.OrdinalIgnoreCase)) continue;
+                    !String.Equals(assignment.Target, filter.Position, StringComparison.OrdinalIgnoreCase))
+                {
+                    List<MonitorRecord> serialMatches = FindBySavedSerial(inventory, assignment.Target, saved);
+                    bool matchesFilter = serialMatches.Any(delegate(MonitorRecord candidate) {
+                        return String.Equals(candidate.StableId, filter.StableId, StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (!matchesFilter) continue;
+                    if (serialMatches.Count > 1)
+                        throw new InvalidOperationException("Monitor target '" + assignment.Target + "' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted.");
+                }
                 IEnumerable<MonitorRecord> targets = String.Equals(assignment.Target, "all", StringComparison.OrdinalIgnoreCase)
                     ? (filter == null ? (IEnumerable<MonitorRecord>)inventory : new[] { filter })
                     : new[] { ResolveTarget(inventory, assignment.Target, saved) };
@@ -384,7 +409,8 @@ namespace MonitorTools.Engine
                     throw new InvalidOperationException("Monitor target '" + item.Key.StableId + "' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted.");
             }
 
-            List<MonitorOperation> plan = new List<MonitorOperation>();
+            HashSet<string> seenFeatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<PendingOperation> pending = new List<PendingOperation>();
             foreach (KeyValuePair<MonitorRecord, MonitorAssignment> item in resolved)
             {
                 MonitorRecord monitor = item.Key;
@@ -392,30 +418,60 @@ namespace MonitorTools.Engine
                 if (assignment.Input != null && !String.IsNullOrWhiteSpace(Convert.ToString(assignment.Input, CultureInfo.InvariantCulture)))
                 {
                     byte code = ResolveInputCode(Convert.ToString(assignment.Input, CultureInfo.InvariantCulture));
-                    plan.Add(new MonitorOperation {
-                        Monitor = monitor, Feature = "input", VcpCode = 0x60, RawValue = code,
-                        Requested = GetPrimaryInputName(code), RequestedCode = "0x" + code.ToString("X2")
-                    });
+                    AddPendingOperation(pending, seenFeatures, monitor, "input", 0x60, code, 0, false,
+                        GetPrimaryInputName(code), "0x" + code.ToString("X2"));
                 }
-                AddPercentageOperation(plan, monitor, "brightness", 0x10, assignment.Brightness);
-                AddPercentageOperation(plan, monitor, "volume", 0x62, assignment.Volume);
+                if (assignment.Brightness != null)
+                {
+                    int percent = ConvertToPercent(assignment.Brightness, "brightness");
+                    AddPendingOperation(pending, seenFeatures, monitor, "brightness", 0x10, 0, percent, true, null, null);
+                }
+                if (assignment.Volume != null)
+                {
+                    int percent = ConvertToPercent(assignment.Volume, "volume");
+                    AddPendingOperation(pending, seenFeatures, monitor, "volume", 0x62, 0, percent, true, null, null);
+                }
+            }
+
+            List<MonitorOperation> plan = new List<MonitorOperation>();
+            foreach (PendingOperation item in pending)
+            {
+                if (!item.NeedsRange)
+                {
+                    plan.Add(new MonitorOperation {
+                        Monitor = item.Monitor, Feature = item.Feature, VcpCode = item.VcpCode, RawValue = item.RawValue,
+                        Requested = item.Requested, RequestedCode = item.RequestedCode
+                    });
+                    continue;
+                }
+                uint current;
+                uint maximum;
+                if (!backend.TryGetVcp(item.Monitor.Handle, item.VcpCode, out current, out maximum) || maximum == 0)
+                    throw new InvalidOperationException("Monitor '" + item.Monitor.StableId + "' does not report a usable " + item.Feature + " range; no writes were attempted.");
+                uint raw = (uint)Math.Round(((double)maximum * item.Percent) / 100.0, MidpointRounding.ToEven);
+                plan.Add(new MonitorOperation {
+                    Monitor = item.Monitor, Feature = item.Feature, VcpCode = item.VcpCode, RawValue = raw,
+                    Requested = item.Percent + "%", RequestedCode = raw + "/" + maximum
+                });
             }
             return plan;
         }
 
-        private void AddPercentageOperation(List<MonitorOperation> plan, MonitorRecord monitor,
-            string feature, byte code, object value)
+        private static void AddPendingOperation(List<PendingOperation> pending, HashSet<string> seenFeatures, MonitorRecord monitor,
+            string feature, byte vcpCode, uint rawValue, int percent, bool needsRange, string requested, string requestedCode)
         {
-            if (value == null) return;
-            int percent = ConvertToPercent(value, feature);
-            uint current;
-            uint maximum;
-            if (!backend.TryGetVcp(monitor.Handle, code, out current, out maximum) || maximum == 0)
-                throw new InvalidOperationException("Monitor '" + monitor.StableId + "' does not report a usable " + feature + " range; no writes were attempted.");
-            uint raw = (uint)Math.Round(((double)maximum * percent) / 100.0, MidpointRounding.ToEven);
-            plan.Add(new MonitorOperation {
-                Monitor = monitor, Feature = feature, VcpCode = code, RawValue = raw,
-                Requested = percent + "%", RequestedCode = raw + "/" + maximum
+            string key = (monitor.StableId ?? "") + "\0" + vcpCode.ToString("X2", CultureInfo.InvariantCulture);
+            if (!seenFeatures.Add(key))
+                throw new InvalidOperationException("Monitor target '" + monitor.StableId + "' is assigned more than once for " + feature + "; no writes were attempted.");
+            pending.Add(new PendingOperation {
+                Monitor = monitor,
+                Feature = feature,
+                VcpCode = vcpCode,
+                RawValue = rawValue,
+                Percent = percent,
+                NeedsRange = needsRange,
+                Requested = requested,
+                RequestedCode = requestedCode
             });
         }
 
@@ -424,7 +480,7 @@ namespace MonitorTools.Engine
             saved = new Dictionary<string, SavedIdentity>(StringComparer.OrdinalIgnoreCase);
             if (String.IsNullOrWhiteSpace(configPath) || !File.Exists(configPath))
                 throw new InvalidOperationException("Profile file '" + configPath + "' was not found.");
-            if (String.IsNullOrWhiteSpace(selectedProfile) || !Regex.IsMatch(selectedProfile, "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$"))
+            if (String.IsNullOrWhiteSpace(selectedProfile) || !Regex.IsMatch(selectedProfile, @"\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z", RegexOptions.CultureInvariant))
                 throw new InvalidOperationException("Profile names use 1-64 letters, digits, hyphens, or underscores.");
             Dictionary<string, object> config = WorkerConfiguration.Read(configPath);
             object profilesValue;
@@ -572,25 +628,26 @@ namespace MonitorTools.Engine
 
         private static byte ResolveInputCode(string inputName)
         {
-            Match hex = Regex.Match(inputName ?? "", "^\\s*0[xX]([0-9a-fA-F]{1,2})\\s*$");
+            string text = inputName ?? "";
+            Match hex = Regex.Match(text, @"\A0[xX]([0-9a-fA-F]{1,2})\z", RegexOptions.CultureInvariant);
             if (hex.Success) return Byte.Parse(hex.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
-            Match number = Regex.Match(inputName ?? "", "^\\s*(\\d{1,3})\\s*$");
+            Match number = Regex.Match(text, @"\A([0-9]{1,3})\z", RegexOptions.CultureInvariant);
             if (number.Success)
             {
-                int value = Int32.Parse(number.Groups[1].Value, CultureInfo.InvariantCulture);
-                if (value < 0 || value > 255) throw new InvalidOperationException("Numeric input source values must be between 0 and 255.");
+                int value;
+                if (!Int32.TryParse(number.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out value) || value < 0 || value > 255)
+                    throw new InvalidOperationException("Numeric input source values must be between 0 and 255.");
                 return (byte)value;
             }
             byte code;
-            string normalized = (inputName ?? "").Trim();
-            if (InputAliases.TryGetValue(normalized, out code)) return code;
+            if (InputAliases.TryGetValue(text, out code)) return code;
             throw new InvalidOperationException("Unknown input source '" + inputName + "'. Use a named input, a decimal value, or a hex value like 0x11.");
         }
 
         private static int ConvertToPercent(object value, string name)
         {
             int number;
-            if (value == null || !Int32.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out number) || number < 0 || number > 100)
+            if (value == null || !Int32.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.None, CultureInfo.InvariantCulture, out number) || number < 0 || number > 100)
                 throw new InvalidOperationException(name + " must be a whole number from 0 through 100.");
             return number;
         }

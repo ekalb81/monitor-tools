@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -33,20 +34,26 @@ namespace MonitorTools.Engine
                         if (!String.IsNullOrEmpty(value)) { operationId = value; break; }
                     }
                 var record = new {
-                    OperationId = operationId, StartedAtUtc = started.ToString("o"), CompletedAtUtc = DateTime.UtcNow.ToString("o"),
+                    OperationId = operationId, StartedAtUtc = started.ToString("o", CultureInfo.InvariantCulture), CompletedAtUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
                     Command = WorkerConfiguration.Get(request, "action"), Profile = WorkerConfiguration.Get(request, "profile"),
                     ConfigPath = configPath, Succeeded = success, Errors = error == null ? new string[0] : new[] { error }, Results = rows,
                     Engine = "compiled-worker"
                 };
                 string directory = LogDirectory();
                 Directory.CreateDirectory(directory);
-                string name = "operation-" + DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffffff") + "-" + Guid.NewGuid().ToString("N") + ".json";
+                string name = "operation-" + DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffffff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N") + ".json";
                 File.WriteAllText(Path.Combine(directory, name), json.Serialize(record), new UTF8Encoding(false));
                 var files = new DirectoryInfo(directory).GetFiles("operation-*.json")
-                    .Where(f => Regex.IsMatch(f.Name, @"\Aoperation-\d{8}T\d{13}-[0-9a-f]{32}\.json\z"))
-                    .OrderByDescending(f => f.Name).ToArray();
+                    .Where(f => Regex.IsMatch(f.Name, @"\Aoperation-[0-9]{8}T[0-9]{13}-[0-9a-f]{32}\.json\z"))
+                    .OrderByDescending(f => f.Name, StringComparer.Ordinal).ToArray();
+                DateTime cutoff = DateTime.UtcNow.AddDays(-30);
                 for (int i = 0; i < files.Length; i++)
-                    if (i >= 100 || files[i].LastWriteTimeUtc < DateTime.UtcNow.AddDays(-30)) files[i].Delete();
+                {
+                    if (i >= 100 || files[i].LastWriteTimeUtc < cutoff)
+                    {
+                        try { files[i].Delete(); } catch { }
+                    }
+                }
             }
             catch (Exception ex) { Console.Error.WriteLine("Could not save operation details: " + ex.Message); }
         }
@@ -81,7 +88,7 @@ namespace MonitorTools.Engine
             catch { issues.Add("Operation logs could not be listed."); }
             string versionPath = Path.Combine(root, "VERSION");
             object document = new Dictionary<string, object> {
-                { "diagnosticSchemaVersion", 1 }, { "generatedAtUtc", DateTime.UtcNow.ToString("o") },
+                { "diagnosticSchemaVersion", 1 }, { "generatedAtUtc", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) },
                 { "applicationVersion", File.Exists(versionPath) ? File.ReadAllText(versionPath).Trim() : "development" },
                 { "windowsVersion", Environment.OSVersion.VersionString }, { "engine", "compiled-worker" },
                 { "capabilitiesRequested", capabilities }, { "identifiersIncluded", false },

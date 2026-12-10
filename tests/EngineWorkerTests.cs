@@ -33,6 +33,7 @@ internal static class EngineWorkerTests
         internal readonly Dictionary<string, Queue<SetResult>> SetPlans = new Dictionary<string, Queue<SetResult>>();
         internal readonly List<WriteCall> Writes = new List<WriteCall>();
         internal readonly List<IntPtr> Destroyed = new List<IntPtr>();
+        internal int VcpReads;
         internal bool IncludeCapabilities;
         internal bool IncludeCurrentInput;
         internal bool EnumerationCompleted;
@@ -48,6 +49,7 @@ internal static class EngineWorkerTests
 
         public bool TryGetVcp(IntPtr handle, byte code, out uint current, out uint maximum)
         {
+            VcpReads++;
             KeyValuePair<uint, uint> range;
             if (Ranges.TryGetValue(Key(handle, code), out range))
             {
@@ -388,6 +390,237 @@ internal static class EngineWorkerTests
             SerialConfig("{\"id-stale\":" + SavedMonitor("SERIAL-SHARED", "Shared Panel", "edid-serial") + "}"), null);
         Assert(!(bool)response["Success"] && shared.Writes.Count == 0 &&
             Convert.ToString(response["Error"]).Contains("ambiguous"), "A serial shared by two live monitors must fail closed.");
+
+        // H2: live monitor filter must match a stale profile assignment via saved serial, while skipping unrelated missing targets.
+        string mixedConfigPath = Path.Combine(testRoot, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(mixedConfigPath,
+            "{\"schemaVersion\":2,\"profiles\":{\"other-pc\":{\"id-stale\":\"hdmi1\",\"id-other\":\"dp1\"}}," +
+            "\"monitors\":{\"id-stale\":" + SavedMonitor("SERIAL2", "Test Panel 2", "edid-serial") + ",\"id-other\":" + SavedMonitor("SERIAL9", "Missing Panel", "edid-serial") + "}}",
+            new UTF8Encoding(false));
+        foreach (string liveFilter in new[] { "id-two", "2", "right" })
+        {
+            FakeBackend liveFiltered = new FakeBackend();
+            liveFiltered.Monitors.Add(Monitor(1, "id-one", 0));
+            liveFiltered.Monitors.Add(Monitor(2, "id-two", 1920));
+            response = ProfileResponse(new MonitorEngine(liveFiltered, delegate(int ignored) { }), mixedConfigPath, liveFilter);
+            Assert((bool)response["Success"] && liveFiltered.Writes.Count == 1 && liveFiltered.Writes[0].Handle == new IntPtr(2),
+                "Filter '" + liveFilter + "' must resolve stale profile entry via saved serial.");
+        }
+
+        FakeBackend unrelatedFilter = new FakeBackend();
+        unrelatedFilter.Monitors.Add(Monitor(1, "id-one", 0));
+        unrelatedFilter.Monitors.Add(Monitor(2, "id-two", 1920));
+        string splitConfigPath = Path.Combine(testRoot, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(splitConfigPath,
+            "{\"schemaVersion\":2,\"profiles\":{\"other-pc\":{\"id-one\":\"dp1\",\"id-stale\":\"hdmi1\"}}," +
+            "\"monitors\":{\"id-stale\":" + SavedMonitor("SERIAL2", "Test Panel 2", "edid-serial") + "}}",
+            new UTF8Encoding(false));
+        response = ProfileResponse(new MonitorEngine(unrelatedFilter, delegate(int ignored) { }), splitConfigPath, "id-one");
+        Assert((bool)response["Success"] && unrelatedFilter.Writes.Count == 1 && unrelatedFilter.Writes[0].Handle == new IntPtr(1),
+            "Filtering for id-one must skip a saved-serial assignment belonging to id-two.");
+
+        // H2 ambiguity: two live monitors with distinct StableIds sharing the saved serial/model must fail closed even when filtering by one live ID.
+        FakeBackend distinctStableSameSerial = new FakeBackend();
+        MonitorRecord dupA = Monitor(1, "id-two-a", 0);
+        MonitorRecord dupB = Monitor(2, "id-two-b", 1920);
+        dupA.Serial = dupB.Serial = "SERIAL-DUP";
+        dupA.Model = dupB.Model = "Dup Panel";
+        distinctStableSameSerial.Monitors.Add(dupA);
+        distinctStableSameSerial.Monitors.Add(dupB);
+        response = ProfileResponse(new MonitorEngine(distinctStableSameSerial, delegate(int ignored) { }),
+            SerialConfig("{\"id-stale\":" + SavedMonitor("SERIAL-DUP", "Dup Panel", "edid-serial") + "}"), "id-two-a");
+        Assert(!(bool)response["Success"] && distinctStableSameSerial.Writes.Count == 0 &&
+            Convert.ToString(response["Error"]).Contains("ambiguous"),
+            "H2 filter must fail closed when a saved-serial target matches multiple live monitors.");
+    }
+
+    private static void DuplicateTargetsAreRejectedBeforeAnyVcpRead()
+    {
+        string[] duplicateConfigs = {
+            "{\"1\":\"hdmi1\",\"left\":\"dp1\"}",
+            "{\"all\":\"hdmi1\",\"left\":\"dp1\"}",
+            "{\"id-one\":\"hdmi1\",\"1\":{\"input\":\"dp1\"}}"
+        };
+        foreach (string profileJson in duplicateConfigs)
+        {
+            FakeBackend backend = new FakeBackend();
+            backend.Monitors.Add(Monitor(1, "id-one", 0));
+            backend.Monitors.Add(Monitor(2, "id-two", 1920));
+            Dictionary<string, object> response = ProfileResponse(new MonitorEngine(backend, delegate(int ignored) { }), Config(profileJson), null);
+            Assert(!(bool)response["Success"] && backend.VcpReads == 0 && backend.Writes.Count == 0 &&
+                Convert.ToString(response["Error"]).Contains("assigned more than once for input; no writes were attempted"),
+                "Duplicate input assignments must fail before any VCP read or write for " + profileJson);
+        }
+
+        FakeBackend dupBrightness = new FakeBackend();
+        dupBrightness.Monitors.Add(Monitor(1, "id-one", 0));
+        dupBrightness.Monitors.Add(Monitor(2, "id-two", 1920));
+        dupBrightness.Range(new IntPtr(1), 0x10, 0, 100);
+        Dictionary<string, object> brightResp = ProfileResponse(new MonitorEngine(dupBrightness, delegate(int ignored) { }),
+            Config("{\"1\":{\"brightness\":30},\"left\":{\"brightness\":60}}"), null);
+        Assert(!(bool)brightResp["Success"] && dupBrightness.VcpReads == 0 && dupBrightness.Writes.Count == 0 &&
+            Convert.ToString(brightResp["Error"]).Contains("assigned more than once for brightness; no writes were attempted"),
+            "Duplicate brightness assignments must fail before any VCP read or write.");
+
+        FakeBackend dupVolume = new FakeBackend();
+        dupVolume.Monitors.Add(Monitor(1, "id-one", 0));
+        dupVolume.Monitors.Add(Monitor(2, "id-two", 1920));
+        dupVolume.Range(new IntPtr(1), 0x62, 0, 100);
+        Dictionary<string, object> volResp = ProfileResponse(new MonitorEngine(dupVolume, delegate(int ignored) { }),
+            Config("{\"1\":{\"volume\":10},\"left\":{\"volume\":20}}"), null);
+        Assert(!(bool)volResp["Success"] && dupVolume.VcpReads == 0 && dupVolume.Writes.Count == 0 &&
+            Convert.ToString(volResp["Error"]).Contains("assigned more than once for volume; no writes were attempted"),
+            "Duplicate volume assignments must fail before any VCP read or write.");
+
+        FakeBackend distinctFeatures = new FakeBackend();
+        distinctFeatures.Monitors.Add(Monitor(1, "id-one", 0));
+        distinctFeatures.Monitors.Add(Monitor(2, "id-two", 1920));
+        distinctFeatures.Range(new IntPtr(1), 0x10, 0, 100);
+        Dictionary<string, object> okResp = ProfileResponse(new MonitorEngine(distinctFeatures, delegate(int ignored) { }),
+            Config("{\"left\":\"hdmi1\",\"1\":{\"brightness\":40}}"), null);
+        Assert((bool)okResp["Success"] && distinctFeatures.VcpReads == 1 && distinctFeatures.Writes.Count == 2,
+            "Distinct VCP codes across separate assignments for the same monitor must succeed.");
+
+        FakeBackend lateInvalid = new FakeBackend();
+        lateInvalid.Monitors.Add(Monitor(1, "id-one", 0));
+        lateInvalid.Monitors.Add(Monitor(2, "id-two", 1920));
+        lateInvalid.Range(new IntPtr(1), 0x10, 0, 100);
+        Dictionary<string, object> badLateResp = ProfileResponse(new MonitorEngine(lateInvalid, delegate(int ignored) { }),
+            Config("{\"id-one\":{\"brightness\":50},\"id-two\":\"not-an-input\"}"), null);
+        Assert(!(bool)badLateResp["Success"] && lateInvalid.VcpReads == 0 && lateInvalid.Writes.Count == 0,
+            "Two-pass BuildPlan must validate all inputs before querying any VCP range.");
+
+        FakeBackend lateDup = new FakeBackend();
+        lateDup.Monitors.Add(Monitor(1, "id-one", 0));
+        lateDup.Monitors.Add(Monitor(2, "id-two", 1920));
+        lateDup.Range(new IntPtr(1), 0x10, 0, 100);
+        Dictionary<string, object> badLateDup = ProfileResponse(new MonitorEngine(lateDup, delegate(int ignored) { }),
+            Config("{\"id-one\":{\"brightness\":50},\"2\":\"hdmi1\",\"right\":\"dp1\"}"), null);
+        Assert(!(bool)badLateDup["Success"] && lateDup.VcpReads == 0 && lateDup.Writes.Count == 0,
+            "Two-pass BuildPlan must detect late duplicates before querying earlier VCP ranges.");
+    }
+
+    private static void StrictInputAndPercentageValidationMatchesContract()
+    {
+        string[] rejectedInputs = { "+15", "0015", " 15 ", " hdmi1 ", "hdmi1\n", "256", "-1", "0x100", "" };
+        foreach (string badInput in rejectedInputs)
+        {
+            string rawJson = "{\"profiles\":{\"other-pc\":{\"id-strict\":" + Json.Serialize(badInput) + "}}}";
+            bool validateFailed = false;
+            try { WorkerConfiguration.Validate(Json.Deserialize<Dictionary<string, object>>(rawJson)); }
+            catch (InvalidDataException) { validateFailed = true; }
+            Assert(validateFailed, "WorkerConfiguration.Validate must reject input " + Json.Serialize(badInput));
+
+            FakeBackend backend = new FakeBackend();
+            backend.Monitors.Add(Monitor(1, "id-strict", 0));
+            Dictionary<string, object> response = ProfileResponse(new MonitorEngine(backend, delegate(int ignored) { }),
+                Config("{\"id-strict\":" + Json.Serialize(badInput) + "}"), null);
+            Assert(!(bool)response["Success"] && backend.Writes.Count == 0,
+                "MonitorEngine must reject input " + Json.Serialize(badInput));
+        }
+
+        object[] rejectedPercents = { "+50", "-1", "1.5", " 50 ", "101", "50\n", -1, 101 };
+        foreach (object badPercent in rejectedPercents)
+        {
+            foreach (string field in new[] { "brightness", "volume" })
+            {
+                string rawJson = "{\"profiles\":{\"other-pc\":{\"id-strict\":{\"" + field + "\":" + Json.Serialize(badPercent) + "}}}}";
+                bool validateFailed = false;
+                try { WorkerConfiguration.Validate(Json.Deserialize<Dictionary<string, object>>(rawJson)); }
+                catch (InvalidDataException) { validateFailed = true; }
+                Assert(validateFailed, "WorkerConfiguration.Validate must reject " + field + " " + Json.Serialize(badPercent));
+
+                FakeBackend backend = new FakeBackend();
+                backend.Monitors.Add(Monitor(1, "id-strict", 0));
+                backend.Range(new IntPtr(1), field == "brightness" ? (byte)0x10 : (byte)0x62, 0, 100);
+                Dictionary<string, object> response = ProfileResponse(new MonitorEngine(backend, delegate(int ignored) { }),
+                    Config("{\"id-strict\":{\"" + field + "\":" + Json.Serialize(badPercent) + "}}"), null);
+                Assert(!(bool)response["Success"] && backend.VcpReads == 0 && backend.Writes.Count == 0,
+                    "MonitorEngine must reject " + field + " " + Json.Serialize(badPercent) + " before any VCP read.");
+            }
+        }
+
+        string[] acceptedInputs = { "0=0", "17=17", "255=255", "015=15", "hdmi1=17", "displayport1=15" };
+        HexInputSpellingsMatchScriptEngine(acceptedInputs);
+
+        FakeBackend brightOk = new FakeBackend();
+        brightOk.Monitors.Add(Monitor(1, "id-strict", 0));
+        brightOk.Range(new IntPtr(1), 0x10, 0, 100);
+        Dictionary<string, object> okBright = ProfileResponse(new MonitorEngine(brightOk, delegate(int ignored) { }),
+            Config("{\"id-strict\":{\"brightness\":\"030\"}}"), null);
+        Assert((bool)okBright["Success"] && brightOk.Writes.Count == 1 && brightOk.Writes[0].Value == 30,
+            "Three-digit ASCII brightness '030' must remain valid.");
+    }
+
+    private static void ActiveDisplayDeviceSlotSelection()
+    {
+        MonitorIdentityReader.EnumDisplayDevicesProc mixedEntries = delegate(string dev, uint num, ref MonitorIdentityReader.DisplayDevice info, uint flags)
+        {
+            Assert(info.cb > 0 && flags == 1, "EnumDisplayDevices must initialize cb and use EDD_GET_DEVICE_INTERFACE_NAME.");
+            if (num == 0)
+            {
+                info.StateFlags = 0;
+                info.DeviceID = @"\\?\DISPLAY#OLD0000#1#{guid}";
+                info.DeviceString = "Inactive Old";
+                return true;
+            }
+            if (num == 1)
+            {
+                info.StateFlags = 1;
+                info.DeviceID = @"\\?\DISPLAY#SAM0001#2#{guid}";
+                info.DeviceString = "Active Slot 0";
+                return true;
+            }
+            if (num == 2)
+            {
+                info.StateFlags = 1;
+                info.DeviceID = @"\\?\DISPLAY#SAM0002#3#{guid}";
+                info.DeviceString = "Active Slot 1";
+                return true;
+            }
+            return false;
+        };
+
+        MonitorIdentity slot0 = MonitorIdentityReader.GetIdentity(@"\\.\DISPLAY1", "Fallback", null, null, 0, mixedEntries);
+        Assert(slot0.DevicePath == @"\\?\DISPLAY#SAM0001#2#{guid}" && slot0.Model == "Active Slot 0",
+            "Slot 0 must skip inactive devNum 0 and pick the first active entry.");
+        MonitorIdentity slot1 = MonitorIdentityReader.GetIdentity(@"\\.\DISPLAY1", "Fallback", null, null, 1, mixedEntries);
+        Assert(slot1.DevicePath == @"\\?\DISPLAY#SAM0002#3#{guid}" && slot1.Model == "Active Slot 1",
+            "Slot 1 must pick the second active entry.");
+        MonitorIdentity outOfRange = MonitorIdentityReader.GetIdentity(@"\\.\DISPLAY1", "Fallback", null, null, 5, mixedEntries);
+        Assert(outOfRange.DevicePath == @"\\?\DISPLAY#SAM0001#2#{guid}",
+            "Out-of-range slot must fall back to the first active entry.");
+
+        MonitorIdentityReader.EnumDisplayDevicesProc inactiveOnly = delegate(string dev, uint num, ref MonitorIdentityReader.DisplayDevice info, uint flags)
+        {
+            if (num == 0)
+            {
+                info.StateFlags = 0;
+                info.DeviceID = @"\\?\DISPLAY#OLD0000#1#{guid}";
+                info.DeviceString = "Inactive First";
+                return true;
+            }
+            if (num == 1)
+            {
+                info.StateFlags = 0;
+                info.DeviceID = @"\\?\DISPLAY#OLD0001#2#{guid}";
+                info.DeviceString = "Inactive Second";
+                return true;
+            }
+            return false;
+        };
+
+        MonitorIdentity fallbackFirst = MonitorIdentityReader.GetIdentity(@"\\.\DISPLAY1", "Fallback", null, null, 1, inactiveOnly);
+        Assert(fallbackFirst.DevicePath == @"\\?\DISPLAY#OLD0000#1#{guid}" && fallbackFirst.Model == "Inactive First",
+            "When zero entries are active, GetIdentity must fall back to devNum 0.");
+
+        MonitorIdentityReader.EnumDisplayDevicesProc none = delegate(string dev, uint num, ref MonitorIdentityReader.DisplayDevice info, uint flags)
+        {
+            return false;
+        };
+        MonitorIdentity noDevice = MonitorIdentityReader.GetIdentity(@"\\.\DISPLAY9", "Fallback Desc", null, null, 0, none);
+        Assert(noDevice.DevicePath == @"\\.\DISPLAY9" && noDevice.Model == "Fallback Desc",
+            "When EnumDisplayDevices returns no entries, GetIdentity must fall back to displayDevice and description.");
     }
 
     // Each pair is "spelling=code", where code is what Switch-MonitorInput.ps1 resolves for that spelling.
@@ -425,6 +658,9 @@ internal static class EngineWorkerTests
             SceneValuesNormalizeAndPartialResultsSurvive();
             FilterSkipsMissingUnrelatedTargets();
             SavedSerialResolvesChangedStableId();
+            DuplicateTargetsAreRejectedBeforeAnyVcpRead();
+            StrictInputAndPercentageValidationMatchesContract();
+            ActiveDisplayDeviceSlotSelection();
             Console.WriteLine("PASS: compiled engine identity, planning, retries, results, and cleanup.");
             return 0;
         }

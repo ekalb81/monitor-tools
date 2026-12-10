@@ -79,7 +79,7 @@ namespace MonitorTools.Engine
                         else if (fieldName == "brightness" || fieldName == "volume")
                         {
                             int number;
-                            if (!Int32.TryParse(Text(field.Value), NumberStyles.Integer, CultureInfo.InvariantCulture, out number) || number < 0 || number > 100)
+                            if (!Int32.TryParse(Text(field.Value), NumberStyles.None, CultureInfo.InvariantCulture, out number) || number < 0 || number > 100)
                                 throw new InvalidDataException(field.Key + " must be an integer percentage from 0 to 100.");
                         }
                         else throw new InvalidDataException("Unknown scene setting: " + field.Key);
@@ -106,18 +106,27 @@ namespace MonitorTools.Engine
 
         private static void ValidateInput(string input)
         {
-            int number;
-            if (Int32.TryParse(input, NumberStyles.Integer, CultureInfo.InvariantCulture, out number) && number >= 0 && number <= 255) return;
-            if (!Regex.IsMatch(input, @"\A(?:0x[0-9a-f]{1,2}|vga1|dvi[12]|dp[12]|displayport[12]?|hdmi[12]?)\z", RegexOptions.IgnoreCase))
+            if (input != null && Regex.IsMatch(input, @"\A[0-9]{1,3}\z", RegexOptions.CultureInvariant))
+            {
+                int number;
+                if (Int32.TryParse(input, NumberStyles.None, CultureInfo.InvariantCulture, out number) && number >= 0 && number <= 255) return;
+            }
+            if (input == null || !Regex.IsMatch(input, @"\A(?:0[xX][0-9a-fA-F]{1,2}|vga1|dvi[12]|dp[12]|displayport[12]?|hdmi[12]?)\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                 throw new InvalidDataException("Unknown input source: " + input);
         }
 
         internal static void Save(Dictionary<string, object> config, string path)
         {
+            Save(config, path, null);
+        }
+
+        internal static void Save(Dictionary<string, object> config, string path, string expectedConfigHash)
+        {
             Validate(config);
+            if (expectedConfigHash != null && !Regex.IsMatch(expectedConfigHash, @"\A(?:[0-9a-fA-F]{64}|absent)\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                throw new InvalidDataException("Invalid configuration hash.");
             path = Path.GetFullPath(path);
             string directory = Path.GetDirectoryName(path);
-            Directory.CreateDirectory(directory);
             string key;
             using (var hash = SHA256.Create()) key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path.ToUpperInvariant()))).Replace("-", "");
             using (var mutex = new Mutex(false, "Local\\MonitorTools.Config." + key))
@@ -128,6 +137,24 @@ namespace MonitorTools.Engine
                 {
                     try { locked = mutex.WaitOne(5000); } catch (AbandonedMutexException) { locked = true; }
                     if (!locked) throw new TimeoutException("Another process is saving profiles. Try again.");
+                    if (expectedConfigHash != null)
+                    {
+                        bool exists = File.Exists(path);
+                        if (!exists)
+                        {
+                            if (!String.Equals(expectedConfigHash, "absent", StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("Profiles changed while the editor was open. Reopen Profiles and hotkeys to use the latest settings.");
+                        }
+                        else
+                        {
+                            string actualHash;
+                            using (var sha = SHA256.Create())
+                                actualHash = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(path))).Replace("-", "").ToLowerInvariant();
+                            if (!String.Equals(actualHash, expectedConfigHash, StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidOperationException("Profiles changed while the editor was open. Reopen Profiles and hotkeys to use the latest settings.");
+                        }
+                    }
+                    Directory.CreateDirectory(directory);
                     File.WriteAllText(staged, Json().Serialize(config), new UTF8Encoding(false));
                     if (File.Exists(path))
                     {

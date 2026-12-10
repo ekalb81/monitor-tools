@@ -96,7 +96,9 @@ namespace MonitorTools.Engine
                                 throw new InvalidOperationException(WorkerConfiguration.Text(WorkerConfiguration.Get(result, "Error")));
                             break;
                         case "saveConfig":
-                            WorkerConfiguration.Save(WorkerConfiguration.Get(request, "config") as Dictionary<string, object>, configPath);
+                            object expectedHashValue = WorkerConfiguration.Get(request, "expectedConfigHash");
+                            string expectedConfigHash = expectedHashValue == null ? null : WorkerConfiguration.Text(expectedHashValue);
+                            WorkerConfiguration.Save(WorkerConfiguration.Get(request, "config") as Dictionary<string, object>, configPath, expectedConfigHash);
                             payload = json.Serialize(new { Status = "saved", ConfigPath = configPath });
                             break;
                         case "diagnostics":

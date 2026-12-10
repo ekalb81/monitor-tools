@@ -95,9 +95,10 @@ namespace MonitorTools.Engine
     internal static class MonitorIdentityReader
     {
         private const uint GetDeviceInterfaceName = 1;
+        private const int DisplayDeviceActive = 0x1;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct DisplayDevice
+        internal struct DisplayDevice
         {
             internal int cb;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] internal string DeviceName;
@@ -106,6 +107,8 @@ namespace MonitorTools.Engine
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] internal string DeviceID;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] internal string DeviceKey;
         }
+
+        internal delegate bool EnumDisplayDevicesProc(string device, uint number, ref DisplayDevice display, uint flags);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern bool EnumDisplayDevices(string device, uint number, ref DisplayDevice display, uint flags);
@@ -131,9 +134,47 @@ namespace MonitorTools.Engine
 
         internal static MonitorIdentity GetIdentity(string displayDevice, string description, string topologyPath, string topologyName)
         {
+            return GetIdentity(displayDevice, description, topologyPath, topologyName, 0);
+        }
+
+        internal static MonitorIdentity GetIdentity(string displayDevice, string description, string topologyPath, string topologyName, int slot)
+        {
+            return GetIdentity(displayDevice, description, topologyPath, topologyName, slot, EnumDisplayDevices);
+        }
+
+        internal static MonitorIdentity GetIdentity(string displayDevice, string description, string topologyPath, string topologyName, int slot,
+            EnumDisplayDevicesProc enumDisplayDevices)
+        {
+            List<DisplayDevice> active = new List<DisplayDevice>();
+            DisplayDevice first = new DisplayDevice();
+            bool hasFirst = false;
+            for (uint devNum = 0; ; devNum++)
+            {
+                DisplayDevice candidate = new DisplayDevice();
+                candidate.cb = Marshal.SizeOf(typeof(DisplayDevice));
+                if (!enumDisplayDevices(displayDevice, devNum, ref candidate, GetDeviceInterfaceName)) break;
+                if (devNum == 0)
+                {
+                    first = candidate;
+                    hasFirst = true;
+                }
+                if ((candidate.StateFlags & DisplayDeviceActive) != 0) active.Add(candidate);
+            }
+
             DisplayDevice device = new DisplayDevice();
-            device.cb = Marshal.SizeOf(typeof(DisplayDevice));
-            bool found = EnumDisplayDevices(displayDevice, 0, ref device, GetDeviceInterfaceName);
+            bool found = false;
+            if (active.Count > 0)
+            {
+                int selectedIndex = (slot >= 0 && slot < active.Count) ? slot : 0;
+                device = active[selectedIndex];
+                found = true;
+            }
+            else if (hasFirst)
+            {
+                device = first;
+                found = true;
+            }
+
             string enumPath = found && !String.IsNullOrWhiteSpace(device.DeviceID) ? device.DeviceID : null;
             string path = SelectLegacyDevicePath(enumPath, displayDevice, topologyPath);
             string interfacePath = enumPath;
@@ -165,7 +206,7 @@ namespace MonitorTools.Engine
                 if (String.IsNullOrWhiteSpace(serial))
                 {
                     uint numeric = (uint)(edid[12] | (edid[13] << 8) | (edid[14] << 16) | (edid[15] << 24));
-                    if (numeric != 0) serial = numeric.ToString();
+                    if (numeric != 0) serial = numeric.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 }
             }
             if (String.IsNullOrWhiteSpace(model)) model = description;

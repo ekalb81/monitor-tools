@@ -50,6 +50,12 @@ function Read-MonitorInput {
 function Get-HotkeyAssignments {
     param([Parameter(Mandatory = $true)]$Config)
     $property = $Config.PSObject.Properties['hotkeys']
+    if ($null -eq $property) {
+        $settings = $Config.PSObject.Properties['settings']
+        if ($null -ne $settings -and $null -ne $settings.Value -and $settings.Value -is [pscustomobject]) {
+            $property = $settings.Value.PSObject.Properties['hotkeys']
+        }
+    }
     if ($null -eq $property -or $null -eq $property.Value -or $property.Value -isnot [pscustomobject]) { return @() }
     return @($property.Value.PSObject.Properties)
 }
@@ -67,6 +73,15 @@ function ConvertTo-CurrentConfiguration {
         $config | Add-Member -NotePropertyName schemaVersion -NotePropertyValue 2
     }
     else { $config.schemaVersion = 2 }
+    $settingsProperty = $config.PSObject.Properties['settings']
+    $settingsObject = if ($null -ne $settingsProperty -and $settingsProperty.Value -is [pscustomobject]) { $settingsProperty.Value } else { $null }
+    $legacyHotkeysProperty = if ($null -ne $settingsObject) { $settingsObject.PSObject.Properties['hotkeys'] } else { $null }
+    if ($HotkeyMode -in @('Preserve', 'Enable') -and $null -eq $config.PSObject.Properties['hotkeys'] -and $null -ne $legacyHotkeysProperty) {
+        $config | Add-Member -NotePropertyName hotkeys -NotePropertyValue $legacyHotkeysProperty.Value
+    }
+    if ($null -ne $legacyHotkeysProperty) {
+        $settingsObject.PSObject.Properties.Remove('hotkeys')
+    }
     if ($HotkeyMode -eq 'Enable' -and @(Get-HotkeyAssignments -Config $config).Count -eq 0) {
         $defaults = [pscustomobject][ordered]@{ 'this-pc' = 'Ctrl+Alt+1'; 'other-pc' = 'Ctrl+Alt+2' }
         if ($null -eq $config.PSObject.Properties['hotkeys']) {
@@ -110,9 +125,17 @@ function Test-ConfigurationExpectation {
 
 function Get-DeploymentMutexName {
     param([string]$Path)
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($fullPath)
+    if (-not [string]::IsNullOrEmpty($root) -and $fullPath.Length -gt $root.Length) {
+        $fullPath = $fullPath.TrimEnd('\', '/')
+    }
+    elseif ([string]::IsNullOrEmpty($root)) {
+        $fullPath = $fullPath.TrimEnd('\', '/')
+    }
     $algorithm = [Security.Cryptography.SHA256]::Create()
     try {
-        $material = [Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Path).ToUpperInvariant())
+        $material = [Text.Encoding]::UTF8.GetBytes($fullPath.ToUpperInvariant())
         $key = [BitConverter]::ToString($algorithm.ComputeHash($material)).Replace('-', '')
         return 'Local\MonitorTools.Install.' + $key
     }
@@ -259,15 +282,15 @@ $legacyConfigBytes = if (Test-Path -LiteralPath $legacyConfigPath -PathType Leaf
 else { $null }
 $switchPath = Join-Path $PSScriptRoot 'Switch-MonitorInput.ps1'
 
-if (Test-Path -LiteralPath $InstallDirectory -PathType Container) {
-    $existingItems = @(Get-ChildItem -LiteralPath $InstallDirectory -Force)
-    if ($existingItems.Count -gt 0) {
-        if (-not (Test-RecognizedInstallation -Path $InstallDirectory)) {
+if (Test-Path -LiteralPath $InstallDirectory) {
+    if (Test-MonitorToolsContainsReparsePoint -Path $InstallDirectory) {
+        throw "InstallDirectory contains a reparse point and cannot be upgraded safely: $InstallDirectory"
+    }
+    if (Test-Path -LiteralPath $InstallDirectory -PathType Container) {
+        $existingItems = @(Get-ChildItem -LiteralPath $InstallDirectory -Force)
+        if ($existingItems.Count -gt 0 -and -not (Test-RecognizedInstallation -Path $InstallDirectory)) {
             throw "InstallDirectory '$InstallDirectory' is not empty and is not a recognized Monitor Tools installation. Choose a new folder."
         }
-        $reparsePoint = Get-ChildItem -LiteralPath $InstallDirectory -Force -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
-        if ($null -ne $reparsePoint) { throw "InstallDirectory contains a reparse point and cannot be upgraded safely: $($reparsePoint.FullName)" }
     }
 }
 
@@ -288,7 +311,7 @@ $monitors = @()
 if (-not $PreserveRegistration) {
     Write-Host "`nDetecting monitors..."
     $monitors = @(& $switchPath -List -PassThru)
-    $monitors | Format-Table Index, Position, Description, CurrentInput -AutoSize | Out-Host
+    $monitors | Format-Table Index, Position, Description, CurrentInputName -AutoSize | Out-Host
 }
 
 $keepProfiles = $false
@@ -308,16 +331,38 @@ elseif ($keepProfiles) {
     $configJson = [IO.File]::ReadAllText($existingConfigPath)
 }
 else {
+    foreach ($monitor in $monitors) {
+        if ($monitor.IdentityStatus -eq 'ambiguous') {
+            throw "Monitor $($monitor.Position) ($($monitor.Description)) has an ambiguous hardware identity ($($monitor.StableId)). Reconnect or rebind the monitor before installing."
+        }
+    }
     $thisPc = [ordered]@{}
     $otherPc = [ordered]@{}
+    $monitorsMetadata = [ordered]@{}
     Write-Host "`nChoose the input connected to each computer, for each monitor:"
     foreach ($monitor in $monitors) {
         Write-Host "`n$($monitor.Position): $($monitor.Description) [$($monitor.DisplayDevice)]"
-        $thisPc[$monitor.Position] = Read-MonitorInput 'Input connected to THIS computer'
-        $otherPc[$monitor.Position] = Read-MonitorInput 'Input connected to the OTHER computer'
+        $stableId = [string]$monitor.StableId
+        $thisPc[$stableId] = Read-MonitorInput 'Input connected to THIS computer'
+        $otherPc[$stableId] = Read-MonitorInput 'Input connected to the OTHER computer'
+        $label = if (-not [string]::IsNullOrWhiteSpace([string]$monitor.Position)) { [string]$monitor.Position }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$monitor.Model)) { [string]$monitor.Model }
+        elseif (-not [string]::IsNullOrWhiteSpace([string]$monitor.Description)) { [string]$monitor.Description }
+        else { $stableId }
+        $monitorsMetadata[$stableId] = [ordered]@{
+            label = $label
+            identityStatus = [string]$monitor.IdentityStatus
+            model = $monitor.Model
+            serial = $monitor.Serial
+            devicePath = $monitor.DevicePath
+            calibration = [ordered]@{ status = 'untested' }
+        }
     }
-    $configJson = [ordered]@{ profiles = [ordered]@{ 'this-pc' = $thisPc; 'other-pc' = $otherPc } } |
-        ConvertTo-Json -Depth 5
+    $configJson = [ordered]@{
+        schemaVersion = 2
+        monitors = $monitorsMetadata
+        profiles = [ordered]@{ 'this-pc' = $thisPc; 'other-pc' = $otherPc }
+    } | ConvertTo-Json -Depth 6
 }
 
 $trayAvailable = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'app\MonitorTools.exe') -PathType Leaf
@@ -393,19 +438,41 @@ if (-not $PreserveRegistration) {
         # resolve monitors in the inventory read above. Leave those stable IDs out of the preview copy
         # only; position, index, and 'all' keys are previewed exactly as written.
         $previewConfig = $configJson | ConvertFrom-Json
+        $savedMonitors = Get-MonitorToolsProperty $previewConfig 'monitors'
         $detectedIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
         foreach ($monitor in $monitors) { if ($null -ne $monitor.StableId) { [void]$detectedIds.Add([string]$monitor.StableId) } }
         $undetected = New-Object System.Collections.Generic.List[string]
         foreach ($profileProperty in @($previewConfig.profiles.PSObject.Properties)) {
             foreach ($assignment in @($profileProperty.Value.PSObject.Properties)) {
                 if ($assignment.Name -match '^id-[0-9a-f]{20}$' -and -not $detectedIds.Contains($assignment.Name)) {
-                    $profileProperty.Value.PSObject.Properties.Remove($assignment.Name)
-                    if (-not $undetected.Contains($assignment.Name)) { $undetected.Add($assignment.Name) }
+                    $serialFallbackEligible = $false
+                    if ($savedMonitors -is [pscustomobject]) {
+                        $savedEntry = Get-MonitorToolsProperty $savedMonitors $assignment.Name
+                        if ($savedEntry -is [pscustomobject]) {
+                            $savedStatus = [string](Get-MonitorToolsProperty $savedEntry 'identityStatus' '')
+                            $savedSerial = [string](Get-MonitorToolsProperty $savedEntry 'serial' '')
+                            if ($savedStatus -ieq 'edid-serial' -and -not [string]::IsNullOrWhiteSpace($savedSerial)) {
+                                $savedModelRaw = Get-MonitorToolsProperty $savedEntry 'model' $null
+                                $savedModel = if ($savedModelRaw -isnot [string] -or [string]::IsNullOrWhiteSpace($savedModelRaw)) { $null } else { $savedModelRaw.Trim() }
+                                $serial = $savedSerial.Trim()
+                                $serialFallbackEligible = @($monitors | Where-Object {
+                                    -not [string]::IsNullOrWhiteSpace([string]$_.Serial) -and
+                                    ([string]$_.Serial).Trim() -ieq $serial -and
+                                    ($null -eq $savedModel -or ([string]$_.Model).Trim() -ieq $savedModel) -and
+                                    @('edid-serial', 'ambiguous') -icontains [string]$_.IdentityStatus -and
+                                    -not $savedMonitors.PSObject.Properties[[string]$_.StableId]
+                                }).Count -gt 0
+                            }
+                        }
+                    }
+                    if (-not $serialFallbackEligible) {
+                        $profileProperty.Value.PSObject.Properties.Remove($assignment.Name)
+                        if (-not $undetected.Contains($assignment.Name)) { $undetected.Add($assignment.Name) }
+                    }
                 }
             }
         }
         if ($undetected.Count -gt 0) {
-            $savedMonitors = Get-MonitorToolsProperty $previewConfig 'monitors'
             $names = foreach ($id in $undetected) {
                 $label = [string](Get-MonitorToolsProperty (Get-MonitorToolsProperty $savedMonitors $id) 'label' '')
                 if ([string]::IsNullOrWhiteSpace($label)) { $id } else { "$label ($id)" }
@@ -451,6 +518,9 @@ $rollbackFailed = $false
 $deploymentMutex = Enter-DeploymentLock -Path $InstallDirectory -WaitSeconds $DeploymentMutexWaitSeconds
 
 try {
+    if ((Test-Path -LiteralPath $InstallDirectory) -and (Test-MonitorToolsContainsReparsePoint -Path $InstallDirectory)) {
+        throw "InstallDirectory contains a reparse point and cannot be upgraded safely: $InstallDirectory"
+    }
     [void][IO.Directory]::CreateDirectory($stagePath)
     if (Test-Path -LiteralPath $InstallDirectory -PathType Container) {
         foreach ($existingItem in @(Get-ChildItem -LiteralPath $InstallDirectory -Force)) {

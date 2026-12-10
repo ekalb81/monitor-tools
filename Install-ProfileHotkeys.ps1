@@ -58,41 +58,59 @@ $powerShellPath = Join-Path ([Environment]::GetFolderPath("System")) "WindowsPow
 if (-not (Test-Path -LiteralPath $powerShellPath -PathType Leaf)) {
     throw "Windows PowerShell executable was not found at '$powerShellPath'."
 }
-$wshShell = New-Object -ComObject WScript.Shell
+$wshShell = $null
+try {
+    $wshShell = New-Object -ComObject WScript.Shell
 
-New-Item -ItemType Directory -Force -Path $shortcutDirectory | Out-Null
+    if (-not (Test-Path -LiteralPath $shortcutDirectory -PathType Container) -and $PSCmdlet.ShouldProcess($shortcutDirectory, 'Create Start Menu shortcut folder')) {
+        New-Item -ItemType Directory -Force -Path $shortcutDirectory | Out-Null
+    }
 
-function New-ProfileShortcut {
-    [CmdletBinding(SupportsShouldProcess = $true)]
-    param(
-        [Parameter(Mandatory = $true)][string]$ShortcutName,
-        [Parameter(Mandatory = $true)][string]$ProfileName,
-        [Parameter(Mandatory = $true)][string]$Hotkey
+    function New-ProfileShortcut {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param(
+            [Parameter(Mandatory = $true)][string]$ShortcutName,
+            [Parameter(Mandatory = $true)][string]$ProfileName,
+            [Parameter(Mandatory = $true)][string]$Hotkey
+        )
+
+        $shortcutPath = Join-Path $shortcutDirectory "$ShortcutName.lnk"
+        if (-not $PSCmdlet.ShouldProcess($shortcutPath, "Install profile hotkey $Hotkey")) {
+            return
+        }
+        $shortcut = $null
+        try {
+            $shortcut = $wshShell.CreateShortcut($shortcutPath)
+            $shortcut.TargetPath = $powerShellPath
+            $shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptRoot\Run-Profile.ps1`" -Profile $ProfileName"
+            $shortcut.WorkingDirectory = $scriptRoot
+            $shortcut.Description = "Switch monitor inputs to the $ProfileName profile."
+            $shortcut.IconLocation = "$powerShellPath,0"
+            $shortcut.Hotkey = $Hotkey
+            $shortcut.Save()
+        }
+        finally {
+            if ($null -ne $shortcut -and [Runtime.InteropServices.Marshal]::IsComObject($shortcut)) {
+                [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+            }
+        }
+
+        [pscustomobject]@{
+            Shortcut = $shortcutPath
+            Profile  = $ProfileName
+            Hotkey   = $Hotkey
+        }
+    }
+
+    $results = @(
+        (New-ProfileShortcut -ShortcutName "This PC Profile" -ProfileName "this-pc" -Hotkey $ThisPcHotkey),
+        (New-ProfileShortcut -ShortcutName "Other PC Profile" -ProfileName "other-pc" -Hotkey $OtherPcHotkey)
     )
 
-    $shortcutPath = Join-Path $shortcutDirectory "$ShortcutName.lnk"
-    if (-not $PSCmdlet.ShouldProcess($shortcutPath, "Install profile hotkey $Hotkey")) {
-        return
-    }
-    $shortcut = $wshShell.CreateShortcut($shortcutPath)
-    $shortcut.TargetPath = $powerShellPath
-    $shortcut.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptRoot\Run-Profile.ps1`" -Profile $ProfileName"
-    $shortcut.WorkingDirectory = $scriptRoot
-    $shortcut.Description = "Switch monitor inputs to the $ProfileName profile."
-    $shortcut.IconLocation = "$powerShellPath,0"
-    $shortcut.Hotkey = $Hotkey
-    $shortcut.Save()
-
-    [pscustomobject]@{
-        Shortcut = $shortcutPath
-        Profile  = $ProfileName
-        Hotkey   = $Hotkey
+    $results | Format-Table -AutoSize
+}
+finally {
+    if ($null -ne $wshShell -and [Runtime.InteropServices.Marshal]::IsComObject($wshShell)) {
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($wshShell)
     }
 }
-
-$results = @(
-    (New-ProfileShortcut -ShortcutName "This PC Profile" -ProfileName "this-pc" -Hotkey $ThisPcHotkey),
-    (New-ProfileShortcut -ShortcutName "Other PC Profile" -ProfileName "other-pc" -Hotkey $OtherPcHotkey)
-)
-
-$results | Format-Table -AutoSize

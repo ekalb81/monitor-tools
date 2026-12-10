@@ -2,6 +2,35 @@ param([Parameter(Mandatory = $true)][string]$RepoRoot)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if (-not ('MockDdcCiForTests' -as [type])) {
+    Add-Type -Path (Join-Path $RepoRoot 'tests\MockDdcCi.cs')
+}
+if (-not (Get-Command Assert-Equal -ErrorAction SilentlyContinue)) {
+    function Assert-Equal {
+        param($Actual, $Expected, [string]$Message)
+        if ($Actual -cne $Expected) {
+            throw "$Message -- expected '$Expected', received '$Actual'."
+        }
+    }
+}
+if (-not (Get-Command Assert-Throws -ErrorAction SilentlyContinue)) {
+    function Assert-Throws {
+        param([scriptblock]$Action, [string]$Pattern)
+        try { & $Action | Out-Null }
+        catch {
+            if ($_.Exception.Message -notlike $Pattern) { throw }
+            return
+        }
+        throw "Expected an error matching '$Pattern'."
+    }
+}
+if (-not (Get-Command Assert-HandlesReleased -ErrorAction SilentlyContinue)) {
+    function Assert-HandlesReleased {
+        Assert-Equal ([MockDdcCiForTests]::Released -join ',') `
+            ([MockDdcCiForTests]::Acquired -join ',') 'Every acquired handle must be released exactly once'
+    }
+}
+
 # Installer prompts resolve to this function. Without a plan every prompt is a test failure.
 $promptPlan = $null
 $promptLog = New-Object System.Collections.Generic.List[string]
@@ -637,6 +666,198 @@ internal static class TrayStandIn
     & $setup -Unattended -InstallDirectory $installedRoot -PreserveRegistration -SkipRegistration -TestElevation NotElevated | Out-Null
     Assert-Equal @(Get-DeploymentLeftovers $installedRoot).Count 0 'Once verified, the old rollback is swept'
     Write-Output 'PASS: tray stays up through rejected installs and restarts only after a clean failure, rollback, or upgrade'
+
+    # H1: Legacy settings.hotkeys migration and removal across Disable, Enable, and top-level precedence.
+    $legacyHotkeyRoot = Join-Path $testRoot 'Legacy Hotkeys App'
+    $legacyHotkeyConfig = New-TestConfig 'legacy-hotkeys.json' ('{"schemaVersion":2,"profiles":{"this-pc":{"center":"displayport1"},"other-pc":{"center":"hdmi1"}},"settings":{"theme":"dark","hotkeys":{"focus":"Ctrl+Alt+7"}}}')
+    [MockDdcCiForTests]::Reset(1)
+    & $setup -Unattended -ConfigurationFile $legacyHotkeyConfig -InstallDirectory $legacyHotkeyRoot -SkipRegistration | Out-Null
+    Assert-HandlesReleased
+    $disabledLegacy = Get-InstalledConfig $legacyHotkeyRoot
+    Assert-Equal (Get-HotkeyText $disabledLegacy) '<none>' 'Disabling hotkeys removes legacy settings.hotkeys'
+    Assert-Equal ($null -eq $disabledLegacy.settings.PSObject.Properties['hotkeys']) $true 'Legacy settings.hotkeys property is removed on Disable'
+    Assert-Equal $disabledLegacy.settings.theme 'dark' 'Other settings survive settings.hotkeys removal'
+    [MockDdcCiForTests]::Reset(1)
+    & $setup -Unattended -ConfigurationFile $legacyHotkeyConfig -InstallDirectory $legacyHotkeyRoot -EnableHotkeys -SkipRegistration | Out-Null
+    Assert-HandlesReleased
+    $enabledLegacy = Get-InstalledConfig $legacyHotkeyRoot
+    Assert-Equal (Get-HotkeyText $enabledLegacy) 'focus=Ctrl+Alt+7' 'Legacy settings.hotkeys migrates to top-level hotkeys when absent'
+    Assert-Equal ($null -eq $enabledLegacy.settings.PSObject.Properties['hotkeys']) $true 'Legacy settings.hotkeys property is removed on Enable'
+    $precedenceConfig = New-TestConfig 'hotkey-precedence.json' ('{"schemaVersion":2,"profiles":{"this-pc":{"center":"displayport1"},"other-pc":{"center":"hdmi1"}},"hotkeys":{},"settings":{"theme":"dark","hotkeys":{"focus":"Ctrl+Alt+7"}}}')
+    [MockDdcCiForTests]::Reset(1)
+    & $setup -Unattended -ConfigurationFile $precedenceConfig -InstallDirectory $legacyHotkeyRoot -EnableHotkeys -SkipRegistration | Out-Null
+    Assert-HandlesReleased
+    $precedenceSaved = Get-InstalledConfig $legacyHotkeyRoot
+    Assert-Equal (Get-HotkeyText $precedenceSaved) 'this-pc=Ctrl+Alt+1;other-pc=Ctrl+Alt+2' 'Existing empty top-level hotkeys takes precedence over legacy settings.hotkeys'
+    Assert-Equal ($null -eq $precedenceSaved.settings.PSObject.Properties['hotkeys']) $true 'Legacy settings.hotkeys is removed even when top-level hotkeys existed'
+
+    # H3: Preview keeps stale stable IDs only when eligible for Find-MonitorBySavedSerial and unbound in monitors.
+    [MockDdcCiForTests]::Reset(2)
+    $twoMonitors = @(& (Join-Path $sourceRoot 'Switch-MonitorInput.ps1') -List -PassThru)
+    Assert-HandlesReleased
+    $live1 = $twoMonitors[0]; $live2 = $twoMonitors[1]
+    $staleId = 'id-00000000000000000001'
+    $serialRoot = Join-Path $testRoot 'Serial Preview App'
+    $serialEligibleConfig = New-TestConfig 'serial-eligible.json' (@{
+        schemaVersion = 2
+        monitors = @{
+            ([string]$live1.StableId) = @{ label = 'Left'; identityStatus = [string]$live1.IdentityStatus; model = [string]$live1.Model; serial = [string]$live1.Serial; devicePath = [string]$live1.DevicePath }
+            $staleId = @{ label = 'Renamed Display'; identityStatus = 'edid-serial'; model = [string]$live2.Model; serial = [string]$live2.Serial; devicePath = 'mock://display/old' }
+        }
+        profiles = @{
+            'this-pc' = @{ ([string]$live1.StableId) = 'displayport1'; $staleId = 'hdmi1' }
+            'other-pc' = @{ ([string]$live1.StableId) = 'hdmi1'; $staleId = 'displayport1' }
+        }
+    } | ConvertTo-Json -Depth 6)
+    [MockDdcCiForTests]::Reset(2)
+    $serialOutput = & $setup -Unattended -ConfigurationFile $serialEligibleConfig -InstallDirectory $serialRoot -SkipRegistration *>&1 | Out-String -Width 4096
+    Assert-HandlesReleased
+    Assert-Equal ($serialOutput -match 'Not currently detected') $false 'Preview retains stale ID eligible for saved-serial fallback without warning'
+    $serialSaved = Get-InstalledConfig $serialRoot
+    Assert-Equal $serialSaved.profiles.'this-pc'.$staleId 'hdmi1' 'Saved config preserves serial-fallback stale ID'
+    $serialBoundConfig = New-TestConfig 'serial-bound.json' (@{
+        schemaVersion = 2
+        monitors = @{
+            ([string]$live1.StableId) = @{ label = 'Left'; identityStatus = [string]$live1.IdentityStatus; model = [string]$live1.Model; serial = [string]$live1.Serial; devicePath = [string]$live1.DevicePath }
+            ([string]$live2.StableId) = @{ label = 'Right'; identityStatus = [string]$live2.IdentityStatus; model = [string]$live2.Model; serial = [string]$live2.Serial; devicePath = [string]$live2.DevicePath }
+            $staleId = @{ label = 'Old Right'; identityStatus = 'edid-serial'; model = [string]$live2.Model; serial = [string]$live2.Serial; devicePath = 'mock://display/old' }
+        }
+        profiles = @{
+            'this-pc' = @{ ([string]$live1.StableId) = 'displayport1'; ([string]$live2.StableId) = 'displayport1'; $staleId = 'hdmi1' }
+            'other-pc' = @{ ([string]$live1.StableId) = 'hdmi1'; ([string]$live2.StableId) = 'hdmi1'; $staleId = 'displayport1' }
+        }
+    } | ConvertTo-Json -Depth 6)
+    [MockDdcCiForTests]::Reset(2)
+    $boundOutput = & $setup -Unattended -ConfigurationFile $serialBoundConfig -InstallDirectory $serialRoot -SkipRegistration *>&1 | Out-String -Width 4096
+    Assert-HandlesReleased
+    Assert-Equal ($boundOutput -match 'Not currently detected' -and $boundOutput.Contains($staleId)) $true 'Preview omits stale ID when live serial match is already bound in monitors'
+    $ambiguousSerialConfig = New-TestConfig 'serial-ambiguous.json' (@{
+        schemaVersion = 2
+        monitors = @{
+            $staleId = @{ label = 'Shared Serial'; identityStatus = 'edid-serial'; model = 'Mock Model shared'; serial = 'SERIAL-shared'; devicePath = 'mock://display/old' }
+        }
+        profiles = @{
+            'this-pc' = @{ $staleId = 'hdmi1' }
+            'other-pc' = @{ $staleId = 'displayport1' }
+        }
+    } | ConvertTo-Json -Depth 6)
+    try {
+        [MockDdcCiForTests]::Reset(2)
+        [MockMonitorIdentityForTests]::DuplicateIdentity = $true
+        Assert-Throws { & $setup -Unattended -ConfigurationFile $ambiguousSerialConfig -InstallDirectory $serialRoot -SkipRegistration } '*Profile preview failed*ambiguous*'
+        Assert-HandlesReleased
+    }
+    finally { [MockMonitorIdentityForTests]::DuplicateIdentity = $false }
+
+    # M5: Interactive setup writes schema 2 with StableId keys and monitors metadata, and fails closed on ambiguous monitors.
+    $interactiveRoot = Join-Path $testRoot 'Interactive Schema2 App'
+    $promptPlan = [ordered]@{
+        'Input connected to THIS computer' = '1'
+        'Input connected to the OTHER computer' = '2'
+        'Enable Ctrl+Alt+1' = 'n'
+        'Start Monitor Tools automatically' = 'n'
+        'Install with these settings' = ''
+    }
+    $promptLog.Clear()
+    [MockDdcCiForTests]::Reset(2)
+    & $setup -InstallDirectory $interactiveRoot -SkipRegistration | Out-Null
+    Assert-HandlesReleased
+    $promptPlan = $null
+    $interactiveSaved = Get-InstalledConfig $interactiveRoot
+    Assert-Equal $interactiveSaved.schemaVersion 2 'Interactive setup writes schemaVersion 2'
+    foreach ($mon in $twoMonitors) {
+        $sid = [string]$mon.StableId
+        Assert-Equal $interactiveSaved.profiles.'this-pc'.$sid 'displayport1' "Interactive this-pc uses StableId key $sid"
+        Assert-Equal $interactiveSaved.profiles.'other-pc'.$sid 'hdmi1' "Interactive other-pc uses StableId key $sid"
+        $meta = $interactiveSaved.monitors.$sid
+        Assert-Equal ($null -ne $meta) $true "Interactive setup writes monitors metadata for $sid"
+        Assert-Equal $meta.identityStatus ([string]$mon.IdentityStatus) 'Interactive monitors metadata records identityStatus'
+        Assert-Equal $meta.model ([string]$mon.Model) 'Interactive monitors metadata records model'
+        Assert-Equal $meta.serial ([string]$mon.Serial) 'Interactive monitors metadata records serial'
+        Assert-Equal $meta.devicePath ([string]$mon.DevicePath) 'Interactive monitors metadata records devicePath'
+        Assert-Equal $meta.calibration.status 'untested' 'Interactive monitors metadata initializes calibration as untested'
+    }
+    Assert-Equal ($null -eq $interactiveSaved.profiles.'this-pc'.PSObject.Properties['left']) $true 'Interactive setup does not write position keys'
+    $ambiguousInteractiveRoot = Join-Path $testRoot 'Interactive Ambiguous App'
+    try {
+        [MockDdcCiForTests]::Reset(2)
+        [MockMonitorIdentityForTests]::DuplicateIdentity = $true
+        Assert-Throws { & $setup -InstallDirectory $ambiguousInteractiveRoot -SkipRegistration } '*ambiguous*'
+        Assert-HandlesReleased
+        Assert-Equal (Test-Path -LiteralPath $ambiguousInteractiveRoot) $false 'Ambiguous interactive setup fails before creating installation'
+    }
+    finally { [MockMonitorIdentityForTests]::DuplicateIdentity = $false }
+
+    # L6: Get-DeploymentMutexName normalizes trailing slashes except drive roots, and reparse points are rejected pre-check and inside the deployment mutex.
+    $setupAst = [Management.Automation.Language.Parser]::ParseFile($setup, [ref]$null, [ref]$null)
+    $mutexFnAst = $setupAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-DeploymentMutexName' }, $true)
+    Assert-Equal ($null -ne $mutexFnAst) $true 'Get-DeploymentMutexName AST must exist'
+    $getMutexName = [scriptblock]::Create($mutexFnAst.Body.GetScriptBlock().ToString())
+    Assert-Equal (& $getMutexName 'C:\MonitorTools\app') (& $getMutexName 'C:\MonitorTools\app\') 'Mutex name ignores single trailing backslash'
+    Assert-Equal (& $getMutexName 'C:\MonitorTools\app') (& $getMutexName 'C:\MonitorTools\app///') 'Mutex name ignores multiple trailing slashes'
+    Assert-Equal (& $getMutexName 'C:\') (& $getMutexName 'C:/') 'Mutex name normalizes drive root separator'
+    Assert-Equal ((& $getMutexName 'C:\') -ne (& $getMutexName 'C:\MonitorTools\app')) $true 'Drive root mutex name differs from subdirectory mutex name'
+
+    $junctionTarget = Join-Path $testRoot 'JunctionTarget'
+    $junctionInstall = Join-Path $testRoot 'JunctionInstall'
+    [void][IO.Directory]::CreateDirectory($junctionTarget)
+    $mklinkOutput = cmd.exe /c "mklink /J `"$junctionInstall`" `"$junctionTarget`"" 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create test directory junction: $mklinkOutput" }
+    try {
+        [MockDdcCiForTests]::Reset(1)
+        Assert-Throws { & $setup -Unattended -ConfigurationFile $plain -InstallDirectory $junctionInstall -SkipRegistration } '*reparse point*'
+        Assert-HandlesReleased
+    }
+    finally {
+        if ([IO.Directory]::Exists($junctionInstall)) { [IO.Directory]::Delete($junctionInstall) }
+    }
+    $reparseRaceInstall = Join-Path $testRoot 'ReparseRaceInstall'
+    $reparseRaceSetup = Join-Path $sourceRoot 'Install-ReparseRace.ps1'
+    $mutexMarker = '$deploymentMutex = Enter-DeploymentLock -Path $InstallDirectory -WaitSeconds $DeploymentMutexWaitSeconds'
+    Assert-Equal ($setupSource.Contains($mutexMarker)) $true 'Deployment mutex marker must exist'
+    $junctionCommand = "cmd.exe /c `"mklink /J ``""$reparseRaceInstall``"" ``""$junctionTarget``""`" | Out-Null"
+    [IO.File]::WriteAllText($reparseRaceSetup, $setupSource.Replace($mutexMarker, ($junctionCommand + [Environment]::NewLine + $mutexMarker)))
+    try {
+        [MockDdcCiForTests]::Reset(1)
+        Assert-Throws { & $reparseRaceSetup -Unattended -ConfigurationFile $plain -InstallDirectory $reparseRaceInstall -SkipRegistration } '*reparse point*'
+        Assert-HandlesReleased
+        Assert-Equal @(Get-DeploymentLeftovers $reparseRaceInstall).Count 0 'Inside-mutex reparse check rejects before creating stage directory'
+    }
+    finally {
+        if ([IO.Directory]::Exists($reparseRaceInstall)) { [IO.Directory]::Delete($reparseRaceInstall) }
+    }
+
+    # L6: Install-ProfileHotkeys.ps1 -WhatIf does not create a nonexistent Start Menu folder.
+    $realHotkeyDir = Join-Path $testRoot 'RealHotkeyScripts'
+    [void][IO.Directory]::CreateDirectory($realHotkeyDir)
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'Install-ProfileHotkeys.ps1') -Destination $realHotkeyDir
+    Copy-Item -LiteralPath (Join-Path $RepoRoot 'Run-Profile.ps1') -Destination $realHotkeyDir
+    $realHotkeyInstaller = Join-Path $realHotkeyDir 'Install-ProfileHotkeys.ps1'
+    & {
+        $hotkeyState = [pscustomobject]@{ Shortcuts = (New-Object System.Collections.Generic.List[object]); DirectoryCreates = 0 }
+        $expectedPs = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+        $fakeHotkeyShell = [pscustomobject]@{}
+        $fakeHotkeyShell | Add-Member -MemberType ScriptMethod -Name CreateShortcut -Value {
+            param($path)
+            $sc = [pscustomobject]@{ Path = $path; TargetPath = ''; Arguments = ''; WorkingDirectory = ''; Description = ''; IconLocation = ''; Hotkey = ''; Saved = $false }
+            $sc | Add-Member -MemberType ScriptMethod -Name Save -Value { $this.Saved = $true }
+            $hotkeyState.Shortcuts.Add($sc)
+            return $sc
+        }
+        function Test-Path { param([string]$LiteralPath, [string]$PathType) return ($LiteralPath -ieq $expectedPs) }
+        function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $hotkeyState.DirectoryCreates++ }
+        function New-Object { param([string]$ComObject) Assert-Equal $ComObject 'WScript.Shell' 'Unexpected COM object'; return $fakeHotkeyShell }
+
+        & $realHotkeyInstaller -WhatIf | Out-Null
+        Assert-Equal $hotkeyState.DirectoryCreates 0 'WhatIf must not create nonexistent Start Menu folder'
+        Assert-Equal $hotkeyState.Shortcuts.Count 0 'WhatIf must not create shortcuts'
+
+        & $realHotkeyInstaller | Out-Null
+        Assert-Equal $hotkeyState.DirectoryCreates 1 'Install creates nonexistent Start Menu folder once'
+        Assert-Equal $hotkeyState.Shortcuts.Count 2 'Install creates both profile shortcuts'
+    }
+
+    Write-Output 'PASS: H1, H3, M5, L1, and L6 setup script regressions'
 }
 finally {
     $env:MONITOR_TOOLS_STANDIN_LOG = $previousTrayLog

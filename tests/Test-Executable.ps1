@@ -55,12 +55,32 @@ try {
 
     $readInput = $windowType.GetMethod('ReadInput', $flags)
     $box = New-Object Windows.Forms.ComboBox
-    foreach ($pair in @(@('HDMI 1', 'hdmi1'), @('HDMI (Samsung 0x05)', '0x05'), @('0x05', '0x05'), @('17', '17'), @('dp1', 'displayport1'))) {
-        $box.Text = $pair[0]
-        $actual = $readInput.Invoke($window, [object[]]@($box.PSObject.BaseObject, 'left'))
-        if ($actual -ne $pair[1]) { throw 'Executable input conversion failed.' }
+    try {
+        foreach ($pair in @(@('HDMI 1', 'hdmi1'), @('HDMI (Samsung 0x05)', '0x05'), @('0x05', '0x05'), @('17', '17'), @('dp1', 'displayport1'))) {
+            $box.Text = $pair[0]
+            $actual = $readInput.Invoke($window, [object[]]@($box.PSObject.BaseObject, 'left'))
+            if ($actual -ne $pair[1]) { throw 'Executable input conversion failed.' }
+        }
+        foreach ($badInput in @('+15', '0015', '256', '0x100')) {
+            $box.Text = $badInput
+            $threw = $false
+            try { [void]$readInput.Invoke($window, [object[]]@($box.PSObject.BaseObject, 'left')) }
+            catch { $threw = $true }
+            if (-not $threw) { throw "Executable ReadInput unexpectedly accepted '$badInput'." }
+        }
     }
-    $box.Dispose()
+    finally { $box.Dispose() }
+
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $inputFromScene = $windowType.GetMethod('InputFromScene', [Reflection.BindingFlags]'Static,NonPublic')
+    if ($null -eq $inputFromScene) { throw 'InputFromScene method was not found on SetupWindow.' }
+    $sceneWithoutInput = $serializer.DeserializeObject('{"brightness": 30}')
+    $sceneInput = $inputFromScene.Invoke($null, [object[]]@($sceneWithoutInput))
+    if ($null -ne $sceneInput) { throw "Expected InputFromScene to return null for an input-less scene, received '$sceneInput'." }
+    $sceneWithInput = $serializer.DeserializeObject('{"input": "0x05", "brightness": 30}')
+    $resolvedSceneInput = $inputFromScene.Invoke($null, [object[]]@($sceneWithInput))
+    if ($resolvedSceneInput -cne '0x05') { throw "Expected InputFromScene to extract '0x05', received '$resolvedSceneInput'." }
     'PASS: executable detection, installation bridge, paths with spaces, and input conversion (mock hardware).'
 }
 finally {

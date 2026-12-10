@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-These entries describe work on `main` through `c9c779e`, which holds the November 30, 2026 review fixes. The build version is `2.1.0`, bumped on November 30, 2026 so that a new install can be told apart from the September `2.0.0` build; no tag exists and this heading does not assert a published release. Hosted CI passed for `c9c779e`. See the [session handoff](SESSION-HANDOFF.md) for current evidence.
+These entries describe work on `main` from the initial implementation through the November 30, 2026 `2.1.0` fixes (`c9c779e`–`ad5b6b3`), the December 9 saved-serial fallback (`d012555`), and the December 10, 2026 `2.1.1` review remediation wave. The build version is `2.1.1`; no tag exists and this heading does not assert a published release. See the [session handoff](SESSION-HANDOFF.md) for current validation status.
 
 ### Added
 
@@ -25,6 +25,23 @@ These entries describe work on `main` through `c9c779e`, which holds the Novembe
 - Stopped the installed tray and worker by exact paths, handling process-exit races while retaining genuine failures.
 - Redacted known diagnostic identifiers case-insensitively while retaining anonymous monitor/profile relationships.
 - A profile no longer fails with "Monitor target ... was not found" when a monitor starts reporting a different EDID product code, as some Samsung G60SD monitors did on December 9, 2026. Both engines fall back to the monitor's saved EDID serial and model when exactly one connected monitor matches and its current ID is not bound to another saved entry.
+
+### Review fixes (December 10, 2026 — 2.1.1)
+
+Fixed:
+
+- **Canonical hotkeys (`H1`):** Top-level `hotkeys` is now the sole canonical write location; `Install.ps1`, Setup, and the tray profile editor promote legacy `settings.hotkeys` only when top-level `hotkeys` is absent and remove `settings.hotkeys` on save or disable.
+- **Filtered serial fallback and duplicate-target rejection (`H2`, `M10`):** Both engines now honor saved-serial fallback during single-monitor filtering (`-MonitorId` / `filterMonitorId`), fail closed on ambiguity, and reject duplicate resolved `(StableId, VcpCode)` assignments within a profile before any VCP read or write.
+- **Serial rebind prompt and schema-2 legacy support (`H3`, `M5`):** Setup explicitly prompts to rebind unique `edid-serial` matches (populating row controls and resetting calibration) and install-time preview retains eligible serial-fallback entries; interactive `Install.ps1` now authors `StableId` keys and `monitors` metadata (failing closed on `ambiguous`), while Setup preserves legacy position loading when `monitors` and `id-...` keys are absent.
+- **Repair manifest and launcher safety (`H4`, `L6`, `D1`):** `Repair.ps1` validates `$manifest.product`, rejects manifest path traversal, properly escapes `--repair-target`, and refuses to launch `Setup.exe` unless verified in `install-manifest.json`; `Run-Profile.ps1` defaults `last-error.log` to `%LOCALAPPDATA%\Monitor Tools\logs\last-error.log` (honoring `MONITOR_TOOLS_LOG_DIRECTORY`).
+- **Setup UI and installer hardening (`M6`, `M8`, `L1`, `L6`):** `SetupWindow.InputFromScene` returns `null` for input-less scenes, elevated `Setup.exe` skips launching an elevated tray and guides the user to the Start Menu, `SetupWindow.Quote` escapes trailing backslashes, `Install.ps1` fixes the `CurrentInputName` column, normalizes mutex names, and checks root reparse points inside the deployment lock, and `Install-ProfileHotkeys.ps1` guards `-WhatIf` folder creation and releases COM objects.
+- **Tray concurrency, safety, and menu polish (`M9`, `L5`, `L7`):** Added `expectedConfigHash` optimistic concurrency checking under the worker configuration mutex, isolated save vs. switch pending state, guarded `ShowEditor()` against concurrent commands, preserved synchronous load/hotkey errors in `recent`, protected shutdown `ScheduleRescan()`, passed live inventory IDs to `ProfileEditor`, added null/ASCII-digit guards in `HotkeyWindow.TryParse`, formatted completion summaries in `recent`, and deferred `ContextMenuStrip` swaps while open.
+- **Cross-engine input validation, display enumeration, and diagnostics (`M7`, `M12`, `L2`, `L3`, `L5`):** Aligned strict decimal (`0`–`255`, 1–3 ASCII digits, no `+`), hex/alias, and `0`–`100` percentage parsing (`NumberStyles.None`, `InvariantCulture`) across both engines, validators, Setup, and tray; normalized tray JSON maps and enforced absolute `config-path.txt`; filtered `EnumDisplayDevices` for `DISPLAY_DEVICE_ACTIVE` by per-`HMONITOR` slot; hardened `Switch-MonitorInput.ps1` capability parsing, `EnumDisplayMonitors` error checks, and target parsing; added `InvariantCulture` log timestamps and locked-file tolerance; and expanded `Export-Diagnostics.ps1` sensitive-key patterns (`adapterluid`, `adapterpath`, `monitorpath`) and recursive secret collection.
+- **Worker client transport (`L4`):** Keyed `WorkerClient` `list` coalescing by `(includeCapabilities, includeCurrentInput)`, handled `\r\n` split across 4096-char read chunks, and preserved stderr on truncated mid-line EOF.
+
+Added and changed:
+
+- **Packaging, manifests, CI, and parity (`M11`, `L7`, `A1`, `D1`, `R1`):** Embedded versioned Windows 10/11 application manifests (`app/tray.manifest`, `app/worker.manifest`, `installer/setup.manifest`), enforced git-tracked source checks in `Build-Setup.ps1`, bumped `VERSION` to `2.1.1`, added root `GPL-3.0` `LICENSE`, added `Check-Documentation.ps1` to CI, expanded cross-engine parity and worker-log redaction tests (shared `MonitorTools.Engine.dll` consolidation remains deferred), cleaned up stale September 2026 `dist/` binaries, and updated `README.md`, `docs/CONFIGURATION.md`, `docs/CHANGELOG.md`, and `docs/SESSION-HANDOFF.md`.
 
 ### Review fixes (November 30, 2026)
 

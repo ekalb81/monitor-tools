@@ -19,7 +19,7 @@ Requirements: Windows PowerShell 5.1 and .NET Framework 4.5 or later (included o
 
 The tray menu provides saved profiles and individual monitor controls. The profile editor supports custom names, hotkeys, and leaving selected monitors unchanged. Hotkeys are registered by the running tray app; registration conflicts are reported. Optional login startup keeps them available after signing in.
 
-The editor refuses to save a row that has settings but no profile name or no monitor, a new profile whose rows name no monitor, a hotkey it cannot parse, or one key combination assigned to two profiles. A row with a monitor and no input, brightness, or volume still means "leave that monitor unchanged". A monitor without a saved label is listed by its ID. Saving resets the whole-desk calibration record only when the assignments of the profiles it tested changed; hotkey and label edits keep it.
+The editor refuses to save a row that has settings but no profile name or no monitor, a new profile whose rows name no monitor, a hotkey it cannot parse, or one key combination assigned to two profiles. It also records a snapshot hash of the configuration when opened and refuses to overwrite changes saved concurrently (reopen **Profiles and hotkeys** to load the latest file). Top-level `hotkeys` is the single canonical storage location; saving or disabling hotkeys clears any legacy `settings.hotkeys` copy. A row with a monitor and no input, brightness, or volume still means "leave that monitor unchanged". A monitor without a saved label is listed by its ID. Saving resets the whole-desk calibration record only when the assignments of the profiles it tested changed; hotkey and label edits keep it.
 
 The tray keeps a compiled C# control worker running for your session. Profile switches no longer start PowerShell or compile interop code. Requests share a queue, with switches ahead of waiting background scans; repeated rescans are combined. Saving profiles and exporting diagnostics leave the tray responsive. A native call already in progress must finish or time out before another hardware command can run.
 
@@ -32,7 +32,7 @@ For a three-monitor desk, useful profiles include:
 | Split desk | Other computer | This computer | Other computer |
 | Center only | Unchanged | Other computer | Unchanged |
 
-New setup profiles use physical monitor IDs. If an identity changes or cannot be distinguished, review the binding in setup rather than silently assigning it to another display. Older position-based profiles remain readable but depend on the current desktop arrangement.
+New setup profiles use physical monitor IDs. If an `edid-serial` monitor's stable ID changes (for example, after an EDID product-code change), switching profiles—including single-monitor retries with `-MonitorId`—falls back to a connected `edid-serial` monitor with the same saved serial (and model, when recorded) when exactly one unbound monitor matches; duplicate matches fail closed as ambiguous before any writes. When Setup detects a unique `edid-serial` match for a missing saved monitor, it prompts explicitly to rebind the mapping (and resets calibration to untested) rather than silently reassigning displays. Older position-based profiles remain readable but depend on the current desktop arrangement.
 
 ## Commands
 
@@ -54,7 +54,7 @@ Run commands from the repository or installed application directory. In a source
 .\Run-Profile.ps1 -Profile split-desk
 ```
 
-Inputs accept `hdmi1`, `hdmi2`, `displayport1`, `displayport2`, `dvi1`, `dvi2`, `vga1`, or a decimal/hexadecimal value from 0 to 255. Targets accept a discovered `StableId`, current position/index, or `all`.
+Inputs accept `hdmi1`, `hdmi2`, `displayport1`, `displayport2`, `dvi1`, `dvi2`, `vga1`, a hexadecimal value (`0x00`–`0xFF`), or a strict decimal value from `0` to `255` (1–3 ASCII digits, no `+` sign). Targets accept a discovered `StableId`, current position/index, or `all`.
 
 ```powershell
 # Example: substitute an ID from your inventory and inputs already identified.
@@ -72,7 +72,7 @@ Inputs accept `hdmi1`, `hdmi2`, `displayport1`, `displayport2`, `dvi1`, `dvi2`, 
 .\Switch-MonitorInput.ps1 -List -IncludeCapabilities
 ```
 
-All assignments are checked before the first write. Hardware failures can still leave a partially applied profile. Results identify the monitor and distinguish accepted commands from physical verification. Concurrent switching requests are coordinated. Retries are bounded, and completed input changes are not automatically undone.
+All assignments are checked before the first write, and duplicate resolved targets for the same monitor and control within one profile are rejected before any read or write. Hardware failures can still leave a partially applied profile. Results identify the monitor and distinguish accepted commands from physical verification. Concurrent switching requests are coordinated. Retries are bounded, and completed input changes are not automatically undone.
 
 Use `-ConfigPath` for another configuration file. `-SaveCurrentSettings` requests persistence on the monitor after a successful write; it is normally unnecessary. `Switch-To-This-PC.cmd` and `Switch-To-Other-PC.cmd` remain aliases for the shorter wrappers.
 
@@ -118,7 +118,7 @@ Export a read-only report from the tray or command line:
 .\Export-Diagnostics.ps1 -OutputPath "$env:USERPROFILE\Desktop\monitor-diagnostics.json"
 ```
 
-Device identifiers are redacted by default. `-IncludeCapabilities` and `-IncludeIdentifiers` explicitly include deeper hardware information. Review reports before sharing. Recent operation records retain the newest 100 files for at most 30 days. The launcher's `last-error.log` retains its most recent failure, so check its timestamp. Unexpected tray errors are appended to `tray-error.log` in the same logs directory.
+Device identifiers are redacted by default. `-IncludeCapabilities` and `-IncludeIdentifiers` explicitly include deeper hardware information. Review reports before sharing. Recent operation records retain the newest 100 files for at most 30 days under `%LOCALAPPDATA%\Monitor Tools\logs`. The launcher writes its most recent failure to `%LOCALAPPDATA%\Monitor Tools\logs\last-error.log` (honoring `MONITOR_TOOLS_LOG_DIRECTORY`), so check its timestamp. Unexpected tray errors are appended to `tray-error.log` in the same logs directory.
 
 ## Build, test, and release
 
@@ -142,4 +142,4 @@ Maintenance scripts live in `tools/`: `Check-Documentation.ps1` (Markdown links,
 
 `VERSION` controls release versioning, including the setup manifest. GitHub Actions tests Windows PowerShell 5.1, PowerShell 7, and the compiled executables. A matching `v<VERSION>` tag publishes the installer and its SHA-256 checksum. Signing uses `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD` workflow secrets; without a certificate the installer is unsigned. Local signing uses `Build-Setup.ps1 -SigningCertificateThumbprint <thumbprint>`.
 
-See [AGENTS.md](AGENTS.md) for contributor guidelines, [TESTING-NOTES.md](TESTING-NOTES.md) for physical outcomes, [hardware notes](docs/HARDWARE-NOTES.md) for the original investigation, and [PowerToys assessment](docs/POWERTOYS-INTEGRATION.md) for optional integration considerations.
+See [AGENTS.md](AGENTS.md) for contributor guidelines, [TESTING-NOTES.md](TESTING-NOTES.md) for physical outcomes, [hardware notes](docs/HARDWARE-NOTES.md) for the original investigation, and [PowerToys assessment](docs/POWERTOYS-INTEGRATION.md) for optional integration considerations. Licensed under the GNU General Public License v3.0 ([LICENSE](LICENSE)).

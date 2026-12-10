@@ -1,6 +1,15 @@
 # Session handoff
 
-Recorded September 21, 2026 and updated December 9, 2026. This captures the September 15–17 implementation and hardware investigation, the subsequent documentation review, the November 30 code review and fixes, and the December 9 identity fix. Hardware observations are dated evidence, not a fresh inspection of the installed application.
+Recorded September 21, 2026 and updated December 10, 2026. This captures the September 15–17 implementation and hardware investigation, the subsequent documentation review, the November 30 code review and fixes, the December 9 identity fix, and the December 10 `2.1.1` remediation wave. Hardware observations are dated evidence, not a fresh inspection of the installed application.
+
+## December 10, 2026 remediation wave (`2.1.1`)
+
+Waves 0–2 implemented the full December 10 review remediation (`H1`–`H4`, `M5`–`M12`, `L1`–`L7`, `A1`, `D1`, `R1`) across both engines, the worker client, the WinForms tray and setup UI, installation/repair/diagnostic scripts, build manifests, and documentation. See the [changelog](CHANGELOG.md) for the item-by-item summary.
+
+- **Packaging and repository updates:** `VERSION` was bumped from `2.1.0` to `2.1.1` (no tag created), embedded Windows 10/11 manifests were added for Setup, the tray (`dpiAware`), and the worker, `Build-Setup.ps1` now enforces git-tracked source checks before compiling, `tools/Check-Documentation.ps1` runs in CI, and a root `GPL-3.0` [LICENSE](../LICENSE) was added (resolving open item #4 below).
+- **Deferred follow-up:** Optional consolidation into a shared `app\MonitorTools.Engine.dll` (`A1`) remains deferred; cross-engine parity tests cover both engines instead.
+- **Safety boundaries:** All remediation work used mock hardware and isolated temporary directories. No real monitor writes (`SetVCPFeature`) occurred, and the live `%LOCALAPPDATA%\Monitor Tools` installation was not modified or restarted.
+- **Pending Wave 3 verification:** Final release build (`Build-Setup.ps1`), full Windows PowerShell 5.1 (`Run-AllTests.ps1 -IncludeExecutable` with ClearType pixel comparison across all 9 visual fixtures) and PowerShell 7 (`Run-AllTests.ps1`) validation, exact PowerShell version recording, and `TESTING-NOTES.md` updates run next in Wave 3 before user-approved desk installation (`2.1.1`).
 
 ## December 9, 2026 changed monitor IDs
 
@@ -27,7 +36,7 @@ A full review found the hardware-safety core sound (complete-plan validation bef
 
 **Not exercised.** The tray's new dialog guards, exception handling, and balloon were compile-checked and unit-tested where headless tests could reach them; the real tray was not launched. Installer changes were tested against isolated temporary roots with stand-in executables, never against the real installation.
 
-**Installed state on Twingo, inspected November 30.** The installed copy is still the September 18 build from before the worker: `app\MonitorTools.exe` is present and `app\MonitorTools.Worker.exe` is not. Its manifest reports `2.0.0`. `VERSION` was bumped to `2.1.0` after this inspection, so an installed copy that reports `2.1.0` is a build of the current sources. It is in daily use; operation logs run through late November.
+**Installed state on Twingo, inspected November 30.** The installed copy is still the September 18 build from before the worker: `app\MonitorTools.exe` is present and `app\MonitorTools.Worker.exe` is not. Its manifest reports `2.0.0`. `VERSION` was bumped to `2.1.0` after this inspection, so an installed copy that reports `2.1.0` is a build of the current sources. It is in daily use; operation logs run through late November. *(Historical note: this pre-upgrade `2.0.0` snapshot is superseded by the later November 30 `2.1.0` installation documented in the December 9 section above.)*
 
 **Open items.**
 
@@ -49,8 +58,12 @@ The implementation was committed and pushed to `main`:
 | `809465a` | Legacy shortcut hotkey handoff and bounded registration retries. |
 | `14cbfe3` | Persistent C# worker, asynchronous tray commands, queue/recovery tests, GPU topology, and upgrade safeguards. |
 | `c9c779e` | November 30 review fixes: worker byte-order mark, setup and installer safeguards, editor validation, backup retention, test and CI repairs. |
+| `0d7d362` | Recorded passing hosted CI (`run 46506935040`) for the November 30 review fixes. |
+| `ed35547` | Preserved the observation explaining why hotkeys moved away from shortcuts. |
+| `ad5b6b3` | Bumped `VERSION` to `2.1.0` without creating a tag. |
+| `d012555` | December 9 identity fix: resolved changed monitor IDs by saved EDID serial across both engines. |
 
-`VERSION` is `2.1.0`, bumped from `2.0.0` on November 30 without a tag; neither the worker work nor the review fixes created a release tag or published a signed installer. Build artifacts are ignored by Git. A pushed source commit does not upgrade an installed copy.
+`VERSION` was bumped to `2.1.0` on November 30 (`ad5b6b3`) and to `2.1.1` in the December 10 remediation wave without creating a release tag or publishing a signed installer. Build artifacts are ignored by Git. A pushed source commit does not upgrade an installed copy.
 
 ## What happened on Twingo
 

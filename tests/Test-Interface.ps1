@@ -32,6 +32,25 @@ try {
     Assert-True ([uint32]$hotkeyArguments[2] -eq [uint32][Windows.Forms.Keys]::D1) 'Ctrl+Alt+1 must register the D1 virtual key.'
     $invalidHotkey = [object[]]@('Ctrl+A+B', [uint32]0, [uint32]0)
     Assert-True (-not [bool]$hotkeyParser.Invoke($null, $invalidHotkey)) 'Hotkeys must contain exactly one base key.'
+    foreach ($badHotkey in @($null, '', '   ', ('Ctrl+Alt+' + [char]0x0662), ('Ctrl+Alt+' + [char]0x0967), "Ctrl+Alt+F1`n")) {
+        $badArgs = [object[]]@($badHotkey, [uint32]0, [uint32]0)
+        Assert-True (-not [bool]$hotkeyParser.Invoke($null, $badArgs)) "Hotkey '$badHotkey' must be rejected without throwing."
+    }
+    $fnArgs = [object[]]@('Ctrl+Alt+F12', [uint32]0, [uint32]0)
+    Assert-True ([bool]$hotkeyParser.Invoke($null, $fnArgs)) 'Ctrl+Alt+F12 must parse.'
+
+    $trayAppType = $trayAssembly.GetType('TrayApplication', $true)
+    $formatCompletion = $trayAppType.GetMethod('FormatProfileCompletion', [Reflection.BindingFlags]'Static,NonPublic')
+    $summary = [string]$formatCompletion.Invoke($null, [object[]]@('Other PC', '{"Success":true,"Results":[{"ApiAccepted":true,"Status":"Accepted"},{"ApiAccepted":false,"Status":"Failed"}]}'))
+    Assert-True ($summary -ceq 'Completed Other PC: 1/2 accepted.') "Unexpected profile completion summary: $summary"
+    $lowerSummary = [string]$formatCompletion.Invoke($null, [object[]]@('Other PC', '{"success":true,"results":[{"apiAccepted":true}]}'))
+    Assert-True ($lowerSummary -ceq 'Completed Other PC: 1/1 accepted.') "Unexpected lowercase profile completion summary: $lowerSummary"
+    $emptySummary = [string]$formatCompletion.Invoke($null, [object[]]@('Other PC', '{"Success":true,"Results":[]}'))
+    Assert-True ($emptySummary -ceq 'Completed Other PC: 0/0 accepted.') "Unexpected empty profile completion summary: $emptySummary"
+    $nonStandardSummary = [string]$formatCompletion.Invoke($null, [object[]]@('Other PC', '{"Status":"ok"}'))
+    Assert-True ($nonStandardSummary -ceq 'Completed Other PC: {"Status":"ok"}') "Unexpected non-standard JSON fallback summary: $nonStandardSummary"
+    $plainSummary = [string]$formatCompletion.Invoke($null, [object[]]@('Other PC', 'plain text'))
+    Assert-True ($plainSummary -ceq 'Completed Other PC: plain text') "Unexpected plain fallback summary: $plainSummary"
 
     $setupOutput = Join-Path $testRoot 'Setup-headless.exe'
     & $compiler /nologo /target:winexe /optimize+ /platform:anycpu "/out:$setupOutput" `

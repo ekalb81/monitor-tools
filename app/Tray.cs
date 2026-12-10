@@ -1,11 +1,14 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -163,7 +166,7 @@ internal static class TrayLog
 
 internal sealed class TrayApplication : ApplicationContext
 {
-    private readonly string root = Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).FullName;
+    private readonly string root;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer();
     private readonly NotifyIcon icon = new NotifyIcon();
     private readonly HotkeyWindow hotkeys = new HotkeyWindow();
@@ -173,10 +176,13 @@ internal sealed class TrayApplication : ApplicationContext
     private Dictionary<string, object> config = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
     private List<Dictionary<string, object>> inventory = new List<Dictionary<string, object>>();
     private string configPath;
+    private string configHash;
     private string recent = "No operations yet.";
     private bool commandRunning;
     private string pendingProfile;
     private string pendingMonitorId;
+    private string pendingSaveProfile;
+    private string pendingSaveMonitorId;
     private bool scanRunning;
     private bool scanPending;
     private bool scanNotifyPending;
@@ -184,13 +190,23 @@ internal sealed class TrayApplication : ApplicationContext
     private bool settingsRunning;
     private bool diagnosticsRunning;
     private ProfileEditor openEditor;
+    private ContextMenuStrip deferredMenu;
+    private readonly List<ContextMenuStrip> retiringMenus = new List<ContextMenuStrip>();
+    internal Action<string, string, MessageBoxIcon> AlertHandler { get; set; }
 
-    internal TrayApplication()
+    internal TrayApplication() : this(
+        Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).FullName,
+        new ProcessWorkerConnectionFactory()) { }
+
+    internal TrayApplication(string applicationRoot, IWorkerConnectionFactory connectionFactory)
     {
+        if (String.IsNullOrWhiteSpace(applicationRoot)) throw new ArgumentNullException("applicationRoot");
+        if (connectionFactory == null) throw new ArgumentNullException("connectionFactory");
+        root = Path.GetFullPath(applicationRoot);
         try
         {
             dispatcher.CreateControl();
-            worker = new WorkerClient(root);
+            worker = new WorkerClient(root, connectionFactory);
             // Runs on a pool thread; TrayLog is thread-safe and never throws.
             worker.IdleExitObserved = delegate(string detail) {
                 TrayLog.Write("Worker exited while idle and was replaced", String.IsNullOrWhiteSpace(detail) ? "(no error output)" : detail);
@@ -219,6 +235,8 @@ internal sealed class TrayApplication : ApplicationContext
                 delegate { SystemEvents.PowerModeChanged -= PowerChanged; },
                 delegate { rescanTimer.Dispose(); },
                 delegate { icon.Visible = false; },
+                delegate { if (icon.ContextMenuStrip != null) { icon.ContextMenuStrip.Closed -= ApplyDeferredMenu; icon.ContextMenuStrip.Dispose(); icon.ContextMenuStrip = null; } },
+                delegate { if (deferredMenu != null) { deferredMenu.Dispose(); deferredMenu = null; } },
                 delegate { icon.Dispose(); },
                 delegate { hotkeys.Dispose(); },
                 delegate { if (worker != null) worker.Dispose(); },
@@ -239,20 +257,46 @@ internal sealed class TrayApplication : ApplicationContext
         if (File.Exists(pointer))
         {
             string value = File.ReadAllText(pointer).Trim();
-            if (!String.IsNullOrWhiteSpace(value))
-                return Path.IsPathRooted(value) ? value : Path.GetFullPath(Path.Combine(root, value));
+            if (String.IsNullOrWhiteSpace(value) || !Path.IsPathRooted(value))
+                throw new InvalidDataException("The installed configuration path must be absolute. Run Repair.");
+            return Path.GetFullPath(value);
         }
         return Path.Combine(root, "monitor-profiles.json");
     }
 
     private void LoadConfig()
     {
+        configHash = null;
         try
         {
-            config = File.Exists(configPath)
-                ? json.Deserialize<Dictionary<string, object>>(File.ReadAllText(configPath, Encoding.UTF8))
-                : new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-            if (config == null) config = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            string computedHash;
+            Dictionary<string, object> loaded;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(configPath);
+                using (SHA256 algorithm = SHA256.Create())
+                {
+                    computedHash = BitConverter.ToString(algorithm.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+                }
+                string text;
+                using (StreamReader reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true))
+                {
+                    text = reader.ReadToEnd();
+                }
+                loaded = NormalizeDictionary(json.Deserialize<Dictionary<string, object>>(text));
+            }
+            catch (FileNotFoundException)
+            {
+                computedHash = "absent";
+                loaded = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                computedHash = "absent";
+                loaded = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            }
+            config = loaded ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            configHash = computedHash;
             RegisterHotkeys();
         }
         catch (Exception error)
@@ -260,6 +304,36 @@ internal sealed class TrayApplication : ApplicationContext
             recent = "Configuration error: " + error.Message;
             icon.ShowBalloonTip(5000, "Monitor Tools", recent, ToolTipIcon.Error);
         }
+    }
+
+    internal static Dictionary<string, object> NormalizeDictionary(Dictionary<string, object> source)
+    {
+        if (source == null) return null;
+        Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, object> pair in source)
+            result[pair.Key] = NormalizeJsonValue(pair.Value);
+        return result;
+    }
+
+    private static object NormalizeJsonValue(object value)
+    {
+        IDictionary<string, object> map = value as IDictionary<string, object>;
+        if (map != null)
+        {
+            Dictionary<string, object> copy = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, object> pair in map)
+                copy[pair.Key] = NormalizeJsonValue(pair.Value);
+            return copy;
+        }
+        IList list = value as IList;
+        if (list != null)
+        {
+            object[] items = new object[list.Count];
+            for (int i = 0; i < list.Count; i++)
+                items[i] = NormalizeJsonValue(list[i]);
+            return items;
+        }
+        return value;
     }
 
     private static Dictionary<string, object> ObjectMap(object value)
@@ -287,13 +361,17 @@ internal sealed class TrayApplication : ApplicationContext
     {
         Dictionary<string, object> values = null;
         object direct;
-        if (config.TryGetValue("hotkeys", out direct)) values = ObjectMap(direct);
-        object settingsValue;
-        Dictionary<string, object> settings;
-        if (values == null && config.TryGetValue("settings", out settingsValue) && (settings = ObjectMap(settingsValue)) != null)
+        bool hasTopLevel = config.TryGetValue("hotkeys", out direct);
+        if (hasTopLevel) values = ObjectMap(direct);
+        else
         {
-            object nested;
-            if (settings.TryGetValue("hotkeys", out nested)) values = ObjectMap(nested);
+            object settingsValue;
+            Dictionary<string, object> settings;
+            if (config.TryGetValue("settings", out settingsValue) && (settings = ObjectMap(settingsValue)) != null)
+            {
+                object nested;
+                if (settings.TryGetValue("hotkeys", out nested)) values = ObjectMap(nested);
+            }
         }
         Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (values != null) foreach (KeyValuePair<string, object> pair in values) result[pair.Key] = Convert.ToString(pair.Value);
@@ -401,9 +479,68 @@ internal sealed class TrayApplication : ApplicationContext
         ToolStripMenuItem exit = new ToolStripMenuItem("Exit");
         exit.Click += delegate { ExitThread(); };
         menu.Items.Add(exit);
-        ContextMenuStrip old = icon.ContextMenuStrip;
+        ContextMenuStrip current = icon.ContextMenuStrip;
+        if (current != null && current.Visible)
+        {
+            ContextMenuStrip staleDeferred = deferredMenu;
+            deferredMenu = menu;
+            if (staleDeferred != null) staleDeferred.Dispose();
+            current.Closed -= ApplyDeferredMenu;
+            current.Closed += ApplyDeferredMenu;
+            return;
+        }
+        if (deferredMenu != null)
+        {
+            deferredMenu.Dispose();
+            deferredMenu = null;
+        }
+        if (current != null) current.Closed -= ApplyDeferredMenu;
         icon.ContextMenuStrip = menu;
-        if (old != null) old.Dispose();
+        if (current != null) current.Dispose();
+    }
+
+    private void ApplyDeferredMenu(object sender, ToolStripDropDownClosedEventArgs e)
+    {
+        ContextMenuStrip closed = sender as ContextMenuStrip;
+        if (closed != null) closed.Closed -= ApplyDeferredMenu;
+        ContextMenuStrip next = deferredMenu;
+        deferredMenu = null;
+        if (next == null) return;
+        if (exiting)
+        {
+            next.Dispose();
+            return;
+        }
+        ContextMenuStrip previous = icon.ContextMenuStrip;
+        icon.ContextMenuStrip = next;
+        if (previous != null && !Object.ReferenceEquals(previous, next))
+        {
+            if (!exiting && !dispatcher.IsDisposed && dispatcher.IsHandleCreated)
+            {
+                retiringMenus.Add(previous);
+                try
+                {
+                    dispatcher.BeginInvoke(new Action(delegate {
+                        retiringMenus.Remove(previous);
+                        if (!previous.IsDisposed) previous.Dispose();
+                    }));
+                }
+                catch (ObjectDisposedException)
+                {
+                    retiringMenus.Remove(previous);
+                    if (!previous.IsDisposed) previous.Dispose();
+                }
+                catch (InvalidOperationException)
+                {
+                    retiringMenus.Remove(previous);
+                    if (!previous.IsDisposed) previous.Dispose();
+                }
+            }
+            else
+            {
+                previous.Dispose();
+            }
+        }
     }
 
     private string ProfileDisplayName(string profile)
@@ -422,12 +559,53 @@ internal sealed class TrayApplication : ApplicationContext
         return value.Length <= length ? value : value.Substring(0, length - 1) + "…";
     }
 
+    internal static string FormatProfileCompletion(string displayName, string output)
+    {
+        if (!String.IsNullOrWhiteSpace(output))
+        {
+            try
+            {
+                JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+                Dictionary<string, object> parsed = NormalizeDictionary(serializer.Deserialize<Dictionary<string, object>>(output));
+                object resultsValue;
+                IList results;
+                if (parsed != null && parsed.TryGetValue("Results", out resultsValue) && (results = resultsValue as IList) != null)
+                {
+                    int total = results.Count;
+                    int accepted = 0;
+                    foreach (object entry in results)
+                    {
+                        IDictionary<string, object> item = entry as IDictionary<string, object>;
+                        if (item == null) continue;
+                        object acceptedValue;
+                        if (item.TryGetValue("ApiAccepted", out acceptedValue) && acceptedValue != null)
+                        {
+                            if (Convert.ToBoolean(acceptedValue, CultureInfo.InvariantCulture)) accepted++;
+                        }
+                        else
+                        {
+                            object statusValue;
+                            if (item.TryGetValue("Status", out statusValue) &&
+                                String.Equals(Convert.ToString(statusValue, CultureInfo.InvariantCulture), "Accepted", StringComparison.OrdinalIgnoreCase))
+                                accepted++;
+                        }
+                    }
+                    return "Completed " + displayName + ": " +
+                        accepted.ToString(CultureInfo.InvariantCulture) + "/" +
+                        total.ToString(CultureInfo.InvariantCulture) + " accepted.";
+                }
+            }
+            catch (Exception) { }
+        }
+        return "Completed " + displayName + ": " + Truncate(output, 180);
+    }
+
     private async void RunProfile(string profile, string monitorId)
     {
         if (exiting) return;
         if (settingsRunning)
         {
-            pendingProfile = profile; pendingMonitorId = monitorId;
+            pendingSaveProfile = profile; pendingSaveMonitorId = monitorId;
             recent = "Queued " + ProfileDisplayName(profile) + "; it will run after profiles are saved.";
             BuildMenu(); return;
         }
@@ -451,7 +629,7 @@ internal sealed class TrayApplication : ApplicationContext
             string output = await worker.InvokeAsync(request, 120000);
             if (exiting) return;
             refreshAfter = true;
-            recent = "Completed " + ProfileDisplayName(profile) + ": " + Truncate(output, 180);
+            recent = FormatProfileCompletion(ProfileDisplayName(profile), output);
             icon.ShowBalloonTip(3500, "Monitor Tools", "Profile completed. Open the tray menu for details.", ToolTipIcon.Info);
         }
         catch (Exception error)
@@ -539,14 +717,41 @@ internal sealed class TrayApplication : ApplicationContext
     private List<Dictionary<string, object>> DeserializeRows(string output)
     {
         string value = output.Trim();
-        if (value.StartsWith("[")) return json.Deserialize<List<Dictionary<string, object>>>(value) ?? new List<Dictionary<string, object>>();
-        Dictionary<string, object> one = json.Deserialize<Dictionary<string, object>>(value);
-        return one == null ? new List<Dictionary<string, object>>() : new List<Dictionary<string, object>> { one };
+        List<Dictionary<string, object>> rows;
+        if (value.StartsWith("[")) rows = json.Deserialize<List<Dictionary<string, object>>>(value) ?? new List<Dictionary<string, object>>();
+        else
+        {
+            Dictionary<string, object> one = json.Deserialize<Dictionary<string, object>>(value);
+            rows = one == null ? new List<Dictionary<string, object>>() : new List<Dictionary<string, object>> { one };
+        }
+        for (int i = 0; i < rows.Count; i++) rows[i] = NormalizeDictionary(rows[i]);
+        return rows;
+    }
+
+    private List<string> LiveMonitorIds()
+    {
+        List<string> ids = new List<string>();
+        foreach (Dictionary<string, object> item in inventory)
+        {
+            object id;
+            if (item != null && item.TryGetValue("StableId", out id))
+            {
+                string text = Convert.ToString(id);
+                if (!String.IsNullOrWhiteSpace(text)) ids.Add(text);
+            }
+        }
+        return ids;
+    }
+
+    private void ShowAlert(string text, string caption, MessageBoxIcon iconType)
+    {
+        if (AlertHandler != null) AlertHandler(text, caption, iconType);
+        else MessageBox.Show(text, caption, MessageBoxButtons.OK, iconType);
     }
 
     private async void ShowEditor()
     {
-        if (exiting || settingsRunning) return;
+        if (exiting || settingsRunning || commandRunning) return;
         // The tray icon stays clickable while the modal editor is up; a second request surfaces the open editor instead of
         // starting another one from the same configuration snapshot.
         if (openEditor != null)
@@ -560,12 +765,13 @@ internal sealed class TrayApplication : ApplicationContext
             return;
         }
         ProfileEditor editor = null;
+        string openedHash = configHash;
         try
         {
             DialogResult choice;
             try
             {
-                editor = new ProfileEditor(config, MonitorLabel, HotkeyMap());
+                editor = new ProfileEditor(config, MonitorLabel, HotkeyMap(), LiveMonitorIds());
                 openEditor = editor;
                 choice = editor.ShowDialog();
             }
@@ -573,42 +779,49 @@ internal sealed class TrayApplication : ApplicationContext
             {
                 // A malformed configuration must give the same visible answer on every attempt.
                 TrayLog.Write("Profile editor failed to open", error);
-                MessageBox.Show("The profile editor could not open: " + error.Message + "\r\nDetails were written to:\r\n" + TrayLog.LogPath(), "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                ShowAlert("The profile editor could not open: " + error.Message + "\r\nDetails were written to:\r\n" + TrayLog.LogPath(), "Monitor Tools", MessageBoxIcon.Error);
                 return;
             }
             finally { openEditor = null; }
             if (choice != DialogResult.OK) return;
-            // The flag is set immediately before the try whose finally clears it; nothing that can throw sits between.
-            settingsRunning = true;
-            bool saved = false;
-            try
-            {
-                BuildMenu();
-                Dictionary<string, object> request = new Dictionary<string, object>();
-                request["action"] = "saveConfig";
-                request["config"] = editor.Result;
-                await worker.InvokeAsync(request, 30000);
-                if (exiting) return;
-                saved = true;
-                LoadConfig();
-                recent = "Profiles and hotkeys saved.";
-                BuildMenu();
-            }
-            catch (Exception error) { if (!exiting) MessageBox.Show(error.Message, "Monitor Tools", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-            finally
-            {
-                settingsRunning = false;
-                if (!exiting)
-                {
-                    // A request queued during the save runs only if the save succeeded; either way it is taken before the menu is rebuilt.
-                    string nextProfile = saved ? pendingProfile : null, nextMonitor = saved ? pendingMonitorId : null;
-                    pendingProfile = null; pendingMonitorId = null;
-                    try { BuildMenu(); }
-                    finally { if (nextProfile != null) RunProfile(nextProfile, nextMonitor); }
-                }
-            }
+            await SaveEditorResultAsync(editor.Result, openedHash);
         }
         finally { if (editor != null) editor.Dispose(); }
+    }
+
+    internal async Task SaveEditorResultAsync(Dictionary<string, object> updatedConfig, string expectedHash)
+    {
+        if (exiting || settingsRunning || commandRunning) return;
+        // The flag is set immediately before the try whose finally clears it; nothing that can throw sits between.
+        settingsRunning = true;
+        bool saved = false;
+        try
+        {
+            BuildMenu();
+            Dictionary<string, object> request = new Dictionary<string, object>();
+            request["action"] = "saveConfig";
+            request["config"] = updatedConfig;
+            if (expectedHash != null) request["expectedConfigHash"] = expectedHash;
+            await worker.InvokeAsync(request, 30000);
+            if (exiting) return;
+            saved = true;
+            recent = "Profiles and hotkeys saved.";
+            LoadConfig();
+            BuildMenu();
+        }
+        catch (Exception error) { if (!exiting) ShowAlert(error.Message, "Monitor Tools", MessageBoxIcon.Error); }
+        finally
+        {
+            settingsRunning = false;
+            if (!exiting)
+            {
+                // A request queued during the save runs only if the save succeeded; either way it is taken before the menu is rebuilt.
+                string nextProfile = saved ? pendingSaveProfile : null, nextMonitor = saved ? pendingSaveMonitorId : null;
+                pendingSaveProfile = null; pendingSaveMonitorId = null;
+                try { BuildMenu(); }
+                finally { if (nextProfile != null) RunProfile(nextProfile, nextMonitor); }
+            }
+        }
     }
 
     private async void ExportDiagnostics()
@@ -645,14 +858,22 @@ internal sealed class TrayApplication : ApplicationContext
     private void ScheduleRescan()
     {
         if (exiting || dispatcher.IsDisposed) return;
-        if (dispatcher.InvokeRequired) { dispatcher.BeginInvoke(new Action(ScheduleRescan)); return; }
+        if (dispatcher.InvokeRequired)
+        {
+            try { dispatcher.BeginInvoke(new Action(ScheduleRescan)); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+            return;
+        }
         rescanTimer.Stop(); rescanTimer.Start();
     }
 
     protected override void ExitThreadCore()
     {
         exiting = true;
-        pendingProfile = null; pendingMonitorId = null; scanPending = false;
+        pendingProfile = null; pendingMonitorId = null;
+        pendingSaveProfile = null; pendingSaveMonitorId = null;
+        scanPending = false;
         SystemEvents.DisplaySettingsChanged -= DisplayChanged;
         SystemEvents.PowerModeChanged -= PowerChanged;
         rescanTimer.Dispose();
@@ -660,6 +881,24 @@ internal sealed class TrayApplication : ApplicationContext
         hotkeys.Dispose();
         dispatcher.Dispose();
         icon.Visible = false;
+        ContextMenuStrip currentMenu = icon.ContextMenuStrip;
+        icon.ContextMenuStrip = null;
+        if (currentMenu != null)
+        {
+            currentMenu.Closed -= ApplyDeferredMenu;
+            currentMenu.Dispose();
+        }
+        if (deferredMenu != null)
+        {
+            deferredMenu.Closed -= ApplyDeferredMenu;
+            deferredMenu.Dispose();
+            deferredMenu = null;
+        }
+        foreach (ContextMenuStrip retiring in retiringMenus.ToArray())
+        {
+            if (!retiring.IsDisposed) retiring.Dispose();
+        }
+        retiringMenus.Clear();
         icon.Dispose();
         base.ExitThreadCore();
     }
@@ -695,6 +934,7 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
     internal static bool TryParse(string value, out uint modifiers, out uint key)
     {
         modifiers = 0; key = 0;
+        if (String.IsNullOrWhiteSpace(value)) return false;
         bool hasBaseKey = false;
         string[] parts = value.ToUpperInvariant().Replace(" ", "").Split('+');
         foreach (string part in parts)
@@ -706,13 +946,13 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
             else
             {
                 if (hasBaseKey) return false;
-                if (part.Length == 1 && Char.IsDigit(part[0])) key = (uint)Keys.D0 + (uint)(part[0] - '0');
+                if (part.Length == 1 && part[0] >= '0' && part[0] <= '9') key = (uint)Keys.D0 + (uint)(part[0] - '0');
                 else if (part.Length == 1 && part[0] >= 'A' && part[0] <= 'Z') key = (uint)Keys.A + (uint)(part[0] - 'A');
                 else
                 {
                     Keys parsed;
                     string[] named = { "ENTER", "ESCAPE", "SPACE", "TAB", "BACK", "DELETE", "INSERT", "HOME", "END", "PAGEUP", "PAGEDOWN", "UP", "DOWN", "LEFT", "RIGHT" };
-                    bool functionKey = Regex.IsMatch(part, "^F(?:[1-9]|1[0-9]|2[0-4])$");
+                    bool functionKey = Regex.IsMatch(part, @"\AF(?:[1-9]|1[0-9]|2[0-4])\z");
                     if ((!functionKey && !named.Contains(part)) || !Enum.TryParse<Keys>(part, true, out parsed)) return false;
                     key = (uint)parsed;
                 }
@@ -978,11 +1218,14 @@ internal sealed class ProfileEditor : Form
     internal Dictionary<string, object> Result { get; private set; }
 
     internal ProfileEditor(Dictionary<string, object> source, Func<string, string> labeler, Dictionary<string, string> hotkeys)
+        : this(source, labeler, hotkeys, null) { }
+
+    internal ProfileEditor(Dictionary<string, object> source, Func<string, string> labeler, Dictionary<string, string> hotkeys, IEnumerable<string> liveMonitorIds)
     {
-        string snapshot = json.Serialize(source);
-        original = json.Deserialize<Dictionary<string, object>>(snapshot);
+        string snapshot = json.Serialize(source ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
+        original = TrayApplication.NormalizeDictionary(json.Deserialize<Dictionary<string, object>>(snapshot));
         // Untouched copy of the configuration the editor was opened with, for deciding what a save really changed.
-        baseline = json.Deserialize<Dictionary<string, object>>(snapshot);
+        baseline = TrayApplication.NormalizeDictionary(json.Deserialize<Dictionary<string, object>>(snapshot));
         monitorLabel = labeler;
         Text = "Profiles and hotkeys";
         ClientSize = new Size(900, 450);
@@ -1017,10 +1260,22 @@ internal sealed class ProfileEditor : Form
         Dictionary<string, object> profiles = MapValue(original, "profiles");
         Dictionary<string, object> monitors = MapValue(original, "monitors");
         HashSet<string> allMonitorIds = new HashSet<string>(monitors.Keys, StringComparer.OrdinalIgnoreCase);
+        if (liveMonitorIds != null)
+        {
+            foreach (string id in liveMonitorIds)
+            {
+                if (!String.IsNullOrWhiteSpace(id)) allMonitorIds.Add(id);
+            }
+        }
         foreach (object profileValue in profiles.Values)
         {
             Dictionary<string, object> assignments = profileValue as Dictionary<string, object>;
             if (assignments != null) foreach (string id in assignments.Keys) allMonitorIds.Add(id);
+        }
+        Dictionary<string, string> normalizedHotkeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (hotkeys != null)
+        {
+            foreach (KeyValuePair<string, string> pair in hotkeys) normalizedHotkeys[pair.Key] = pair.Value;
         }
         Dictionary<string, string> idToLabel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -1039,7 +1294,7 @@ internal sealed class ProfileEditor : Form
         foreach (KeyValuePair<string, object> profile in profiles)
         {
             Dictionary<string, object> assignments = profile.Value as Dictionary<string, object>;
-            string hotkey; hotkeys.TryGetValue(profile.Key, out hotkey);
+            string hotkey; normalizedHotkeys.TryGetValue(profile.Key, out hotkey);
             IEnumerable<string> rowIds = assignments != null && assignments.Count > 0 ? assignments.Keys :
                 (allMonitorIds.Count > 0 ? allMonitorIds.Take(1) : new[] { "" });
             bool first = true;
@@ -1136,15 +1391,15 @@ internal sealed class ProfileEditor : Form
                 throw new InvalidOperationException("Unknown monitor '" + monitor + "'.");
             if (assignments.ContainsKey(stableId)) throw new InvalidOperationException("Each profile may assign a monitor only once.");
             int percentage;
-            if (brightness.Length > 0 && (!Int32.TryParse(brightness, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Brightness must be 0-100.");
-            if (volume.Length > 0 && (!Int32.TryParse(volume, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Volume must be 0-100.");
+            if (brightness.Length > 0 && (!Int32.TryParse(brightness, NumberStyles.None, CultureInfo.InvariantCulture, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Brightness must be 0-100.");
+            if (volume.Length > 0 && (!Int32.TryParse(volume, NumberStyles.None, CultureInfo.InvariantCulture, out percentage) || percentage < 0 || percentage > 100)) throw new InvalidOperationException("Volume must be 0-100.");
             if (brightness.Length == 0 && volume.Length == 0) assignments[stableId] = input;
             else
             {
-                Dictionary<string, object> scene = new Dictionary<string, object>();
+                Dictionary<string, object> scene = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                 if (input.Length > 0) scene["input"] = input;
-                if (brightness.Length > 0) scene["brightness"] = Int32.Parse(brightness);
-                if (volume.Length > 0) scene["volume"] = Int32.Parse(volume);
+                if (brightness.Length > 0) scene["brightness"] = Int32.Parse(brightness, NumberStyles.None, CultureInfo.InvariantCulture);
+                if (volume.Length > 0) scene["volume"] = Int32.Parse(volume, NumberStyles.None, CultureInfo.InvariantCulture);
                 assignments[stableId] = scene;
             }
         }
@@ -1172,10 +1427,11 @@ internal sealed class ProfileEditor : Form
             claimed[combination] = pair.Key;
         }
         original["profiles"] = profiles;
-        Dictionary<string, object> settings = MapValue(original, "settings");
-        settings["hotkeys"] = hotkeyValues;
-        original["settings"] = settings;
         original["hotkeys"] = hotkeyValues;
+        object settingsValue;
+        Dictionary<string, object> settings;
+        if (original.TryGetValue("settings", out settingsValue) && (settings = settingsValue as Dictionary<string, object>) != null)
+            settings.Remove("hotkeys");
         InvalidateCalibrations(profiles);
         return original;
     }
@@ -1263,6 +1519,9 @@ internal sealed class ProfileEditor : Form
     private static string NormalizedNumber(string value)
     {
         int number;
-        return Int32.TryParse(value, out number) ? number.ToString(System.Globalization.CultureInfo.InvariantCulture) : (value ?? "").Trim();
+        string trimmed = (value ?? "").Trim();
+        return Int32.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out number)
+            ? number.ToString(CultureInfo.InvariantCulture)
+            : trimmed;
     }
 }

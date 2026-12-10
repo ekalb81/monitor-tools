@@ -38,14 +38,28 @@ function ConvertFrom-TestJson {
 }
 
 function New-Editor {
-    param([string]$Json, [hashtable]$Labels)
+    param([string]$Json, [hashtable]$Labels, [string[]]$LiveMonitorIds = $null)
     $assembly = [Reflection.Assembly]::LoadFrom($TrayAssembly)
     $type = $assembly.GetType('ProfileEditor', $true)
     $config = ConvertFrom-TestJson $Json
     $labeler = [Func[string, string]]{ param($id) if ($Labels.ContainsKey($id)) { return [string]$Labels[$id] }; return $id }
     $hotkeys = New-Object 'Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
-    if ($config.ContainsKey('hotkeys')) {
-        foreach ($pair in (Get-Map $config 'hotkeys').GetEnumerator()) { $hotkeys[[string]$pair.Key] = [string]$pair.Value }
+    foreach ($entry in $config.GetEnumerator()) {
+        if ([string]::Equals($entry.Key, 'hotkeys', [StringComparison]::OrdinalIgnoreCase) -and $entry.Value -is [Collections.Generic.Dictionary[string, object]]) {
+            foreach ($pair in ([Collections.Generic.Dictionary[string, object]]$entry.Value).GetEnumerator()) {
+                $hotkeys[[string]$pair.Key] = [string]$pair.Value
+            }
+        }
+    }
+    if ($null -ne $LiveMonitorIds) {
+        $constructor = $type.GetConstructors((Get-Flags)) | Where-Object { $_.GetParameters().Count -eq 4 } | Select-Object -First 1
+        $arguments = [object[]]@(
+            $config.PSObject.BaseObject,
+            $labeler.PSObject.BaseObject,
+            $hotkeys.PSObject.BaseObject,
+            [string[]]$LiveMonitorIds
+        )
+        return $constructor.Invoke([Reflection.BindingFlags]::Default, $null, $arguments, $null)
     }
     $constructor = $type.GetConstructors((Get-Flags)) | Where-Object { $_.GetParameters().Count -eq 3 } | Select-Object -First 1
     $arguments = [object[]]@(
@@ -389,6 +403,78 @@ function Invoke-EditorInvalidatesCalibration {
     finally { $editor.Dispose() }
 }
 
+function Invoke-EditorNoSettingsHotkeys {
+    $withoutSettings = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left"}},"profiles":{"focus":{"id-a":"hdmi1"}},"hotkeys":{"focus":"Ctrl+Alt+1"}}'
+    $editor = New-Editor $withoutSettings @{ 'id-a' = 'Left' }
+    try {
+        $result = Assert-Accepted $editor 'Config without settings saves cleanly'
+        Assert-True (-not $result.ContainsKey('settings')) 'BuildResult must not create an empty settings object when absent'
+        Assert-Equal ([string](Get-Map $result 'hotkeys')['focus']) 'Ctrl+Alt+1' 'Top-level hotkeys must be written'
+    }
+    finally { $editor.Dispose() }
+
+    $withLegacy = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left"}},"profiles":{"focus":{"id-a":"hdmi1"}},"settings":{"startAtLogin":true,"hotkeys":{"focus":"Ctrl+Alt+2"}},"hotkeys":{"focus":"Ctrl+Alt+1"}}'
+    $editor = New-Editor $withLegacy @{ 'id-a' = 'Left' }
+    try {
+        $result = Assert-Accepted $editor 'Config with legacy settings.hotkeys saves cleanly'
+        $settings = Get-Map $result 'settings'
+        Assert-True (-not $settings.ContainsKey('hotkeys')) 'BuildResult must remove legacy settings.hotkeys'
+        Assert-True ([bool]$settings['startAtLogin']) 'Unrelated settings entries must remain intact'
+        Assert-Equal ([string](Get-Map $result 'hotkeys')['focus']) 'Ctrl+Alt+1' 'Top-level hotkeys must remain canonical'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorCaseInsensitiveJson {
+    $mixed = '{"SCHEMAVERSION":2,"MONITORS":{"ID-A":{"LABEL":"Left"}},"PROFILES":{"FOCUS":{"ID-A":{"INPUT":"hdmi1","BRIGHTNESS":30,"VOLUME":20}}},"HOTKEYS":{"FOCUS":"Ctrl+Alt+6"}}'
+    $editor = New-Editor $mixed @{ 'id-a' = 'Left' }
+    try {
+        $row = Get-EditorRow $editor 'FOCUS' 'Left'
+        Assert-Equal ([string]$row.Cells[2].Value) 'hdmi1' 'Case-insensitive scene input loaded'
+        Assert-Equal ([string]$row.Cells[3].Value) '30' 'Case-insensitive scene brightness loaded'
+        Assert-Equal ([string]$row.Cells[4].Value) '20' 'Case-insensitive scene volume loaded'
+        Assert-Equal ([string]$row.Cells[5].Value) 'Ctrl+Alt+6' 'Case-insensitive hotkey loaded'
+        $result = Assert-Accepted $editor 'Case-insensitive JSON round-trips cleanly'
+        $focus = Get-Map (Get-Map $result 'profiles') 'focus'
+        $scene = [Collections.Generic.Dictionary[string, object]]$focus['id-a']
+        Assert-Equal ([string]$scene['INPUT']) 'hdmi1' 'Returned dictionaries must be case-insensitive'
+        Assert-Equal ([int]$scene['BRIGHTNESS']) 30 'Returned scene brightness must be accessible case-insensitively'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorLiveInventoryIds {
+    $json = '{"schemaVersion":2,"monitors":{"id-a":{"label":"Left"}},"profiles":{"focus":{"id-a":"hdmi1"}},"hotkeys":{}}'
+    $editor = New-Editor $json @{ 'id-a' = 'Left'; 'id-live-only' = 'Live Display' } @('id-live-only')
+    try {
+        $monitorColumn = [Windows.Forms.DataGridViewComboBoxColumn](Get-EditorGrid $editor).Columns[1]
+        Assert-True ($monitorColumn.Items.Contains('Live Display')) 'Live inventory monitor ID must appear in the editor Monitor dropdown'
+        Add-EditorRow $editor -Profile 'extra' -Monitor 'Live Display' -Port 'displayport1'
+        $result = Assert-Accepted $editor 'Row referencing a live inventory monitor ID must save cleanly'
+        $extra = Get-Map (Get-Map $result 'profiles') 'extra'
+        Assert-Equal ([string]$extra['id-live-only']) 'displayport1' 'Saved profile must map the live monitor ID'
+    }
+    finally { $editor.Dispose() }
+}
+
+function Invoke-EditorStrictPercentage {
+    foreach ($bad in @('+50', '-1', '1.5', '101')) {
+        $editor = New-DeskEditor
+        try {
+            (Get-EditorRow $editor 'extra' 'Left').Cells[3].Value = $bad
+            Assert-Refused $editor @('Brightness must be 0-100.') "Brightness '$bad' must be rejected"
+        }
+        finally { $editor.Dispose() }
+
+        $editor = New-DeskEditor
+        try {
+            (Get-EditorRow $editor 'extra' 'Left').Cells[4].Value = $bad
+            Assert-Refused $editor @('Volume must be 0-100.') "Volume '$bad' must be rejected"
+        }
+        finally { $editor.Dispose() }
+    }
+}
+
 function New-SetupWindow {
     $assembly = [Reflection.Assembly]::LoadFrom($SetupAssembly)
     $type = $assembly.GetType('SetupWindow', $true)
@@ -450,6 +536,10 @@ function Invoke-Scenario {
         'editor-hotkeys' { Invoke-EditorHotkeys }
         'editor-calibration-kept' { Invoke-EditorCalibrationKept }
         'editor-calibration-reset' { Invoke-EditorCalibrationReset }
+        'editor-no-settings-hotkeys' { Invoke-EditorNoSettingsHotkeys }
+        'editor-case-insensitive-json' { Invoke-EditorCaseInsensitiveJson }
+        'editor-live-inventory-ids' { Invoke-EditorLiveInventoryIds }
+        'editor-strict-percentage' { Invoke-EditorStrictPercentage }
         'setup-preserve' { Invoke-SetupPreserve }
         'setup-identity' { Invoke-SetupIdentityChange }
         default { throw "Unknown interface scenario '$Scenario'." }
@@ -478,7 +568,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the setup behavior fixture.' }
 
     $failures = New-Object Collections.Generic.List[string]
-    foreach ($name in @('editor-preserve', 'editor-duplicates', 'editor-legacy', 'editor-invalidate', 'editor-blank-name', 'editor-missing-monitor', 'editor-empty-profile', 'editor-existing-empty', 'editor-blank-label', 'editor-hotkeys', 'editor-calibration-kept', 'editor-calibration-reset', 'setup-preserve', 'setup-identity')) {
+    foreach ($name in @('editor-preserve', 'editor-duplicates', 'editor-legacy', 'editor-invalidate', 'editor-blank-name', 'editor-missing-monitor', 'editor-empty-profile', 'editor-existing-empty', 'editor-blank-label', 'editor-hotkeys', 'editor-calibration-kept', 'editor-calibration-reset', 'editor-no-settings-hotkeys', 'editor-case-insensitive-json', 'editor-live-inventory-ids', 'editor-strict-percentage', 'setup-preserve', 'setup-identity')) {
         $stdout = Join-Path $testRoot "$name.out"; $stderr = Join-Path $testRoot "$name.err"
         $hostPath = (Get-Process -Id $PID).Path
         $quote = { param([string]$Value) '"' + $Value.Replace('"', '\"') + '"' }

@@ -1,7 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
 
 internal static class HotkeyRecoveryTests
 {
@@ -342,6 +350,466 @@ internal static class HotkeyRecoveryTests
         Assert(String.Join(",", ran.ToArray()) == "one,two,three,four", "A failing cleanup step must not skip later steps or escape.");
     }
 
+    private sealed class MockTrayWorkerConnection : IWorkerConnection
+    {
+        private readonly Func<Dictionary<string, object>, string> handler;
+        private readonly Queue<string> responses = new Queue<string>();
+        private readonly object gate = new object();
+        private TaskCompletionSource<string> waiter;
+
+        internal MockTrayWorkerConnection(Func<Dictionary<string, object>, string> requestHandler)
+        {
+            handler = requestHandler;
+        }
+
+        public string ErrorText { get { return ""; } }
+        public bool HasExited { get { return false; } }
+        public void Kill() { }
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (waiter != null) { waiter.TrySetResult(null); waiter = null; }
+            }
+        }
+
+        public Task WriteLineAsync(string line)
+        {
+            JavaScriptSerializer json = new JavaScriptSerializer();
+            Dictionary<string, object> request = json.Deserialize<Dictionary<string, object>>(line);
+            Task.Run(delegate {
+                string responseLine = handler(request);
+                lock (gate)
+                {
+                    if (waiter != null)
+                    {
+                        TaskCompletionSource<string> pending = waiter;
+                        waiter = null;
+                        pending.TrySetResult(responseLine);
+                    }
+                    else
+                    {
+                        responses.Enqueue(responseLine);
+                    }
+                }
+            });
+            return Task.FromResult(0);
+        }
+
+        public Task<string> ReadLineAsync(int maximumBytes)
+        {
+            lock (gate)
+            {
+                if (responses.Count > 0) return Task.FromResult(responses.Dequeue());
+                waiter = new TaskCompletionSource<string>();
+                return waiter.Task;
+            }
+        }
+    }
+
+    private sealed class MockTrayWorkerFactory : IWorkerConnectionFactory
+    {
+        private readonly Func<Dictionary<string, object>, string> handler;
+        internal MockTrayWorkerFactory(Func<Dictionary<string, object>, string> requestHandler) { handler = requestHandler; }
+        public IWorkerConnection Start(string root) { return new MockTrayWorkerConnection(handler); }
+    }
+
+    private static string WorkerResponse(string id, bool success, string payload, string error)
+    {
+        return new JavaScriptSerializer().Serialize(new { id = id, success = success, payload = payload, error = error });
+    }
+
+    private static string NewTrayAppRoot()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "monitor-tools-trayapp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        return root;
+    }
+
+    private static void RemoveTrayAppRoot(string root)
+    {
+        if (Directory.Exists(root) && Path.GetFileName(root).StartsWith("monitor-tools-trayapp-", StringComparison.Ordinal))
+            Directory.Delete(root, true);
+    }
+
+    private static void RunOnSta(Action action)
+    {
+        Exception failure = null;
+        Thread thread = new Thread(delegate() {
+            System.Windows.Forms.Timer kick = new System.Windows.Forms.Timer { Interval = 1 };
+            kick.Tick += delegate {
+                kick.Stop();
+                kick.Dispose();
+                try { action(); }
+                catch (Exception error) { failure = error; }
+                finally { Application.ExitThread(); }
+            };
+            kick.Start();
+            Application.Run();
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        if (!thread.Join(15000)) throw new TimeoutException("STA tray test timed out.");
+        if (failure != null) throw new InvalidOperationException("STA tray test failed: " + failure.Message, failure);
+    }
+
+    private static void PumpUntil(Func<bool> condition, int timeoutMs, string description)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline) throw new TimeoutException("Timed out waiting for: " + description);
+            Application.DoEvents();
+            Thread.Sleep(5);
+        }
+        Application.DoEvents();
+    }
+
+    private static void PumpUntil(Func<bool> condition, int timeoutMs)
+    {
+        PumpUntil(condition, timeoutMs, "tray UI condition");
+    }
+
+    private static T GetField<T>(object target, string name)
+    {
+        FieldInfo field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert(field != null, "Missing field: " + name);
+        return (T)field.GetValue(target);
+    }
+
+    private static void SetField(object target, string name, object value)
+    {
+        FieldInfo field = target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert(field != null, "Missing field: " + name);
+        field.SetValue(target, value);
+    }
+
+    private static object CallMethod(object target, string name, params object[] args)
+    {
+        MethodInfo method = target.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        Assert(method != null, "Missing method: " + name);
+        return method.Invoke(target, args);
+    }
+
+    private static void RelativeAndEmptyConfigPathRejected()
+    {
+        RunOnSta(delegate {
+            foreach (string pointerText in new[] { "data\\monitor-profiles.json", "   " })
+            {
+                string root = NewTrayAppRoot();
+                try
+                {
+                    File.WriteAllText(Path.Combine(root, "config-path.txt"), pointerText);
+                    bool threw = false;
+                    try
+                    {
+                        using (TrayApplication tray = new TrayApplication(root, new MockTrayWorkerFactory(r => WorkerResponse(Convert.ToString(r["id"]), true, "[]", null)))) { }
+                    }
+                    catch (InvalidDataException error)
+                    {
+                        threw = error.Message.Contains("The installed configuration path must be absolute. Run Repair.");
+                    }
+                    Assert(threw, "Invalid config-path.txt '" + pointerText + "' must throw InvalidDataException.");
+                }
+                finally { RemoveTrayAppRoot(root); }
+            }
+        });
+    }
+
+    private static void HotkeyMapRespectsTopLevelPresenceAndHashTracksFile()
+    {
+        RunOnSta(delegate {
+            string root = NewTrayAppRoot();
+            try
+            {
+                string configPath = Path.Combine(root, "monitor-profiles.json");
+                MockTrayWorkerFactory factory = new MockTrayWorkerFactory(r => WorkerResponse(Convert.ToString(r["id"]), true, "[]", null));
+                using (TrayApplication tray = new TrayApplication(root, factory))
+                {
+                    PumpUntil(() => !GetField<bool>(tray, "scanRunning"), 3000);
+                    Assert(GetField<string>(tray, "configHash") == "absent", "Missing config file must set configHash to 'absent'.");
+
+                    byte[] bom = new UTF8Encoding(true).GetPreamble();
+                    byte[] body = new UTF8Encoding(false).GetBytes("{\"profiles\":{\"focus\":{\"id-a\":\"hdmi1\"}},\"hotkeys\":{},\"settings\":{\"hotkeys\":{\"focus\":\"Ctrl+Alt+2\"}}}");
+                    byte[] raw = bom.Concat(body).ToArray();
+                    File.WriteAllBytes(configPath, raw);
+                    string expectedSha;
+                    using (SHA256 sha = SHA256.Create()) expectedSha = BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", "").ToLowerInvariant();
+
+                    CallMethod(tray, "LoadConfig");
+                    Assert(GetField<string>(tray, "configHash") == expectedSha, "LoadConfig must compute SHA-256 of exact file bytes.");
+                    Dictionary<string, string> map = (Dictionary<string, string>)CallMethod(tray, "HotkeyMap");
+                    Assert(map.Count == 0, "Empty top-level hotkeys object must not fall back to settings.hotkeys.");
+
+                    File.WriteAllText(configPath, "{\"profiles\":{\"focus\":{\"id-a\":\"hdmi1\"}},\"hotkeys\":null,\"settings\":{\"hotkeys\":{\"focus\":\"Ctrl+Alt+2\"}}}", new UTF8Encoding(false));
+                    CallMethod(tray, "LoadConfig");
+                    map = (Dictionary<string, string>)CallMethod(tray, "HotkeyMap");
+                    Assert(map.Count == 0, "Explicit null top-level hotkeys must not fall back to settings.hotkeys.");
+
+                    Dictionary<string, object> fallbackConfig = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                        "{\"profiles\":{\"focus\":{\"id-a\":\"hdmi1\"}},\"settings\":{\"hotkeys\":{\"focus\":\"Ctrl+Alt+2\"}}}");
+                    SetField(tray, "config", TrayApplication.NormalizeDictionary(fallbackConfig));
+                    map = (Dictionary<string, string>)CallMethod(tray, "HotkeyMap");
+                    Assert(map.Count == 1 && map["focus"] == "Ctrl+Alt+2", "Absent top-level hotkeys must fall back to settings.hotkeys.");
+                    tray.ExitThread();
+                }
+            }
+            finally { RemoveTrayAppRoot(root); }
+        });
+    }
+
+    private static void SaveConcurrencyHashAndPendingSaveIsolation()
+    {
+        RunOnSta(delegate {
+            string root = NewTrayAppRoot();
+            try
+            {
+                string configPath = Path.Combine(root, "monitor-profiles.json");
+                string initialJson = "{\"schemaVersion\":2,\"profiles\":{\"other-pc\":{\"id-a\":\"hdmi1\"}},\"hotkeys\":{}}";
+                File.WriteAllText(configPath, initialJson, new UTF8Encoding(false));
+                string expectedSha;
+                using (SHA256 sha = SHA256.Create())
+                    expectedSha = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(configPath))).Replace("-", "").ToLowerInvariant();
+
+                ManualResetEventSlim saveGate = new ManualResetEventSlim(false);
+                bool failSave = true;
+                List<string> sentHashes = new List<string>();
+                List<string> executedProfiles = new List<string>();
+                MockTrayWorkerFactory factory = new MockTrayWorkerFactory(delegate(Dictionary<string, object> req) {
+                    string id = Convert.ToString(req["id"]);
+                    string action = Convert.ToString(req["action"]);
+                    if (action == "list") return WorkerResponse(id, true, "[]", null);
+                    if (action == "saveConfig")
+                    {
+                        sentHashes.Add(req.ContainsKey("expectedConfigHash") ? Convert.ToString(req["expectedConfigHash"]) : null);
+                        saveGate.Wait();
+                        if (failSave) return WorkerResponse(id, false, "", "Profiles changed while the editor was open.");
+                        return WorkerResponse(id, true, "{\"Status\":\"saved\"}", null);
+                    }
+                    if (action == "profile")
+                    {
+                        executedProfiles.Add(Convert.ToString(req["profile"]));
+                        return WorkerResponse(id, true, "{\"Success\":true,\"Results\":[{\"ApiAccepted\":true,\"Status\":\"Accepted\"}]}", null);
+                    }
+                    return WorkerResponse(id, false, "", "Unexpected action");
+                });
+
+                using (TrayApplication tray = new TrayApplication(root, factory))
+                {
+                    List<string> alerts = new List<string>();
+                    tray.AlertHandler = delegate(string text, string caption, MessageBoxIcon iconType) { alerts.Add(text); };
+                    PumpUntil(() => !GetField<bool>(tray, "scanRunning"), 3000, "initial scanRunning=false");
+
+                    // While commandRunning is true, ShowEditor must return early without opening an editor.
+                    SetField(tray, "commandRunning", true);
+                    CallMethod(tray, "ShowEditor");
+                    Assert(GetField<ProfileEditor>(tray, "openEditor") == null, "ShowEditor must not open while commandRunning is true.");
+                    SetField(tray, "commandRunning", false);
+
+                    // Queue a profile behind a failing saveConfig; pendingProfile must stay untouched.
+                    SetField(tray, "pendingProfile", "keep-pending");
+                    Dictionary<string, object> updated = TrayApplication.NormalizeDictionary(new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(initialJson));
+                    Task saveTask = tray.SaveEditorResultAsync(updated, expectedSha);
+                    PumpUntil(() => GetField<bool>(tray, "settingsRunning"), 2000, "first settingsRunning=true");
+                    CallMethod(tray, "RunProfile", "other-pc", null);
+                    Assert(GetField<string>(tray, "pendingSaveProfile") == "other-pc", "RunProfile while settingsRunning must use pendingSaveProfile.");
+                    Assert(GetField<string>(tray, "pendingProfile") == "keep-pending", "pendingSaveProfile must not overwrite pendingProfile.");
+                    saveGate.Set();
+                    PumpUntil(() => saveTask.IsCompleted, 3000, "first saveTask.IsCompleted");
+                    Assert(sentHashes.Count == 1 && sentHashes[0] == expectedSha, "saveConfig must send expectedConfigHash.");
+                    Assert(alerts.Count == 1 && alerts[0].Contains("Profiles changed"), "Failed save must surface alert.");
+                    Assert(GetField<string>(tray, "pendingSaveProfile") == null, "Failed save must clear pendingSaveProfile.");
+                    Assert(GetField<string>(tray, "pendingProfile") == "keep-pending", "Failed save must not discard pendingProfile.");
+                    Assert(executedProfiles.Count == 0, "Failed save must not run queued pendingSaveProfile.");
+
+                    // Now succeed saveConfig with queued pendingSaveProfile and verify it runs and formats completion.
+                    SetField(tray, "pendingProfile", null);
+                    failSave = false;
+                    saveGate.Reset();
+                    Task saveSuccessTask = tray.SaveEditorResultAsync(updated, expectedSha);
+                    PumpUntil(() => GetField<bool>(tray, "settingsRunning"), 2000, "second settingsRunning=true");
+                    CallMethod(tray, "RunProfile", "other-pc", null);
+                    saveGate.Set();
+                    PumpUntil(() => saveSuccessTask.IsCompleted && executedProfiles.Count == 1 && !GetField<bool>(tray, "commandRunning"), 4000, "second save + queued profile completion");
+
+                    // A failing RunProfile must clear pendingProfile without discarding pendingSaveProfile.
+                    SetField(tray, "pendingSaveProfile", "keep-save-pending");
+                    SetField(tray, "pendingProfile", "drop-on-fail");
+                    MockTrayWorkerFactory failingProfileFactory = new MockTrayWorkerFactory(r =>
+                        Convert.ToString(r["action"]) == "list"
+                            ? WorkerResponse(Convert.ToString(r["id"]), true, "[]", null)
+                            : WorkerResponse(Convert.ToString(r["id"]), false, "", "Switch failed"));
+                    using (TrayApplication failingTray = new TrayApplication(root, failingProfileFactory))
+                    {
+                        failingTray.AlertHandler = delegate { };
+                        PumpUntil(() => !GetField<bool>(failingTray, "scanRunning"), 3000, "failingTray scan");
+                        SetField(failingTray, "pendingSaveProfile", "keep-save-pending");
+                        SetField(failingTray, "pendingProfile", "drop-on-fail");
+                        CallMethod(failingTray, "RunProfile", "other-pc", null);
+                        PumpUntil(() => !GetField<bool>(failingTray, "commandRunning"), 3000, "failing RunProfile completion");
+                        Assert(GetField<string>(failingTray, "pendingProfile") == null, "Failed RunProfile must clear pendingProfile.");
+                        Assert(GetField<string>(failingTray, "pendingSaveProfile") == "keep-save-pending", "Failed RunProfile must not clear pendingSaveProfile.");
+                        failingTray.ExitThread();
+                    }
+                    Assert(GetField<string>(tray, "recent") == "Completed other-pc: 1/1 accepted.",
+                        "Queued profile after save must summarize completion cleanly, got: " + GetField<string>(tray, "recent"));
+                    tray.ExitThread();
+                }
+            }
+            finally { RemoveTrayAppRoot(root); }
+        });
+    }
+
+    private static void RecentPreservesSyncLoadAndHotkeyFailuresAfterSave()
+    {
+        RunOnSta(delegate {
+            string root = NewTrayAppRoot();
+            try
+            {
+                string configPath = Path.Combine(root, "monitor-profiles.json");
+                File.WriteAllText(configPath, "{\"schemaVersion\":2,\"profiles\":{\"focus\":{\"id-a\":\"hdmi1\"}},\"hotkeys\":{}}", new UTF8Encoding(false));
+                string writeOnSave = "{\"schemaVersion\":2,\"profiles\":{\"focus\":{\"id-a\":\"hdmi1\"}},\"hotkeys\":{\"focus\":\"Ctrl+A+B\"}}";
+
+                MockTrayWorkerFactory factory = new MockTrayWorkerFactory(delegate(Dictionary<string, object> req) {
+                    string id = Convert.ToString(req["id"]);
+                    string action = Convert.ToString(req["action"]);
+                    if (action == "list") return WorkerResponse(id, true, "[]", null);
+                    if (action == "saveConfig")
+                    {
+                        File.WriteAllText(configPath, writeOnSave, new UTF8Encoding(false));
+                        return WorkerResponse(id, true, "{\"Status\":\"saved\"}", null);
+                    }
+                    return WorkerResponse(id, false, "", "Unexpected action");
+                });
+
+                using (TrayApplication tray = new TrayApplication(root, factory))
+                {
+                    tray.AlertHandler = delegate { };
+                    PumpUntil(() => !GetField<bool>(tray, "scanRunning"), 3000);
+
+                    Dictionary<string, object> payload = TrayApplication.NormalizeDictionary(new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                        "{\"schemaVersion\":2,\"profiles\":{\"focus\":{\"id-a\":\"hdmi1\"}},\"hotkeys\":{}}"));
+                    Task invalidHotkeySave = tray.SaveEditorResultAsync(payload, GetField<string>(tray, "configHash"));
+                    PumpUntil(() => invalidHotkeySave.IsCompleted, 3000);
+                    string afterHotkeyError = GetField<string>(tray, "recent");
+                    Assert(afterHotkeyError.StartsWith("Hotkey unavailable:", StringComparison.Ordinal),
+                        "Synchronous HotkeyRegistrationFailed must not be overwritten by save confirmation; got: " + afterHotkeyError);
+
+                    writeOnSave = "{invalid-json";
+                    Task invalidJsonSave = tray.SaveEditorResultAsync(payload, GetField<string>(tray, "configHash"));
+                    PumpUntil(() => invalidJsonSave.IsCompleted, 3000);
+                    string afterLoadError = GetField<string>(tray, "recent");
+                    Assert(afterLoadError.StartsWith("Configuration error:", StringComparison.Ordinal),
+                        "Synchronous LoadConfig failure must not be overwritten by save confirmation; got: " + afterLoadError);
+                    tray.ExitThread();
+                }
+            }
+            finally { RemoveTrayAppRoot(root); }
+        });
+    }
+
+    private static void DeferredMenuSwapsOnCloseAndDisposesOnExit()
+    {
+        RunOnSta(delegate {
+            string root = NewTrayAppRoot();
+            try
+            {
+                MockTrayWorkerFactory factory = new MockTrayWorkerFactory(r => WorkerResponse(Convert.ToString(r["id"]), true, "[]", null));
+                using (TrayApplication tray = new TrayApplication(root, factory))
+                {
+                    PumpUntil(() => !GetField<bool>(tray, "scanRunning"), 3000);
+                    NotifyIcon icon = GetField<NotifyIcon>(tray, "icon");
+                    ContextMenuStrip menu1 = icon.ContextMenuStrip;
+                    Assert(menu1 != null, "Initial context menu must exist.");
+                    int closedSignals = 0;
+                    menu1.Closed += delegate { closedSignals++; };
+                    menu1.Show(new Point(0, 0));
+                    Application.DoEvents();
+                    Assert(menu1.Visible, "Context menu must report Visible while open.");
+
+                    CallMethod(tray, "BuildMenu");
+                    ContextMenuStrip deferred1 = GetField<ContextMenuStrip>(tray, "deferredMenu");
+                    Assert(deferred1 != null && object.ReferenceEquals(icon.ContextMenuStrip, menu1),
+                        "BuildMenu while open must defer replacement rather than replacing active menu.");
+
+                    CallMethod(tray, "BuildMenu");
+                    ContextMenuStrip deferred2 = GetField<ContextMenuStrip>(tray, "deferredMenu");
+                    Assert(deferred2 != null && !object.ReferenceEquals(deferred1, deferred2) && deferred1.IsDisposed,
+                        "Repeated BuildMenu while open must replace and dispose earlier deferredMenu.");
+
+                    CallMethod(tray, "BuildMenu");
+                    ContextMenuStrip deferred3 = GetField<ContextMenuStrip>(tray, "deferredMenu");
+                    Assert(deferred3 != null && deferred2.IsDisposed, "Third BuildMenu must dispose second deferredMenu.");
+
+                    FieldInfo closedKeyField = typeof(ToolStripDropDown).GetField("EventClosed", BindingFlags.Static | BindingFlags.NonPublic);
+                    if (closedKeyField != null)
+                    {
+                        System.ComponentModel.EventHandlerList events = (System.ComponentModel.EventHandlerList)typeof(System.ComponentModel.Component)
+                            .GetProperty("Events", BindingFlags.Instance | BindingFlags.NonPublic)
+                            .GetValue(menu1, null);
+                        Delegate closedList = events[closedKeyField.GetValue(null)];
+                        int applyCount = closedList == null ? 0 : closedList.GetInvocationList().Count(d => d.Method.Name == "ApplyDeferredMenu");
+                        Assert(applyCount == 1, "Repeated BuildMenu while open must attach ApplyDeferredMenu only once; got " + applyCount);
+                    }
+
+                    menu1.Close();
+                    Application.DoEvents();
+                    Assert(closedSignals == 1, "Menu Closed should fire once.");
+                    Assert(object.ReferenceEquals(icon.ContextMenuStrip, deferred3), "Closing open menu must swap in latest deferredMenu.");
+                    Assert(menu1.IsDisposed, "Previous open menu must be disposed after swap.");
+                    Assert(GetField<ContextMenuStrip>(tray, "deferredMenu") == null, "deferredMenu must be cleared after swap.");
+
+                    // Now leave a deferredMenu pending when ExitThreadCore runs and verify both menus are disposed.
+                    deferred3.Show(new Point(0, 0));
+                    Application.DoEvents();
+                    CallMethod(tray, "BuildMenu");
+                    ContextMenuStrip pendingOnExit = GetField<ContextMenuStrip>(tray, "deferredMenu");
+                    Assert(pendingOnExit != null, "Expected pending deferredMenu before exit.");
+                    tray.ExitThread();
+                    Assert(deferred3.IsDisposed && pendingOnExit.IsDisposed, "ExitThreadCore must dispose both current and deferred menus.");
+                    Assert(GetField<ContextMenuStrip>(tray, "deferredMenu") == null, "ExitThreadCore must clear deferredMenu.");
+                }
+            }
+            finally { RemoveTrayAppRoot(root); }
+        });
+    }
+
+    private static void ScheduleRescanSwallowsExitExceptions()
+    {
+        RunOnSta(delegate {
+            string root = NewTrayAppRoot();
+            try
+            {
+                MockTrayWorkerFactory factory = new MockTrayWorkerFactory(r => WorkerResponse(Convert.ToString(r["id"]), true, "[]", null));
+                TrayApplication tray = new TrayApplication(root, factory);
+                PumpUntil(() => !GetField<bool>(tray, "scanRunning"), 3000);
+                Control dispatcher = GetField<Control>(tray, "dispatcher");
+
+                // Force InvokeRequired with disposed/destroyed dispatcher handle while exiting == false to exercise BeginInvoke catch.
+                dispatcher.Dispose();
+                Exception threadError = null;
+                Thread bg = new Thread(delegate() {
+                    try { CallMethod(tray, "ScheduleRescan"); }
+                    catch (Exception ex) { threadError = ex; }
+                });
+                bg.Start();
+                bg.Join();
+                Assert(threadError == null, "ScheduleRescan must swallow ObjectDisposedException/InvalidOperationException on background thread.");
+
+                tray.ExitThread();
+                tray.Dispose();
+                Thread afterExit = new Thread(delegate() {
+                    try { CallMethod(tray, "ScheduleRescan"); }
+                    catch (Exception ex) { threadError = ex; }
+                });
+                afterExit.Start();
+                afterExit.Join();
+                Assert(threadError == null, "ScheduleRescan after ExitThread must not throw.");
+            }
+            finally { RemoveTrayAppRoot(root); }
+        });
+    }
+
     internal static int Main()
     {
         try
@@ -361,6 +829,13 @@ internal static class HotkeyRecoveryTests
             FaultNoticesAreRateLimitedNotSuppressed();
             StartupCleanupRunsEveryStepAndNeverThrows();
             Console.WriteLine("PASS: fault notices are rate limited rather than suppressed, and startup cleanup isolates each step.");
+            RelativeAndEmptyConfigPathRejected();
+            HotkeyMapRespectsTopLevelPresenceAndHashTracksFile();
+            SaveConcurrencyHashAndPendingSaveIsolation();
+            RecentPreservesSyncLoadAndHotkeyFailuresAfterSave();
+            DeferredMenuSwapsOnCloseAndDisposesOnExit();
+            ScheduleRescanSwallowsExitExceptions();
+            Console.WriteLine("PASS: tray config path, hash concurrency, pendingSave isolation, deferred menu swap, and rescan shutdown guards pass.");
             return 0;
         }
         catch (Exception error)

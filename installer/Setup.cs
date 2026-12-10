@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -247,7 +249,31 @@ internal sealed class SetupWindow : Form
         hotkeys.Enabled = !value; startAtLogin.Enabled = !value; thisName.Enabled = !value; otherName.Enabled = !value; table.Enabled = !value; UseWaitCursor = value;
     }
 
-    internal static string Quote(string value) { return "\"" + value.Replace("\"", "\\\"") + "\""; }
+    internal static string Quote(string value)
+    {
+        if (value == null) value = "";
+        StringBuilder builder = new StringBuilder();
+        builder.Append('"');
+        int backslashes = 0;
+        foreach (char ch in value)
+        {
+            if (ch == '\\') { backslashes++; }
+            else if (ch == '"')
+            {
+                builder.Append('\\', backslashes * 2 + 1);
+                builder.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0) { builder.Append('\\', backslashes); backslashes = 0; }
+                builder.Append(ch);
+            }
+        }
+        if (backslashes > 0) builder.Append('\\', backslashes * 2);
+        builder.Append('"');
+        return builder.ToString();
+    }
     private static string RunPowerShell(string workingDirectory, string name, string arguments, int timeout)
     {
         string executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -327,8 +353,11 @@ internal sealed class SetupWindow : Form
                 { profileCalibrationStatus = GetString(full, "status"); profileCalibrationVerifiedAt = GetString(full, "verifiedAt"); }
             }
             LoadComputerNames(); ResetTable(); foreach (Dictionary<string, object> monitor in monitors) AddRow(monitor, existing);
+            bool reboundBySerial = OfferUniqueSerialRebinds();
             if (rows.Any(delegate(MonitorRow row) { return row.CalibrationStatus != "verified"; })) { profileCalibrationStatus = "untested"; profileCalibrationVerifiedAt = null; }
-            status.Text = invalidExisting ? "Saved profiles could not be read. Choose inputs again; the old file will be backed up." : "Use Identify to match each physical display. A verified result belongs to this monitor and these two input choices.";
+            status.Text = invalidExisting ? "Saved profiles could not be read. Choose inputs again; the old file will be backed up."
+                : reboundBySerial ? "Saved monitor mapping replaced explicitly. Re-test both input directions."
+                : "Use Identify to match each physical display. A verified result belongs to this monitor and these two input choices.";
         }
         catch (Exception error)
         {
@@ -372,6 +401,16 @@ internal sealed class SetupWindow : Form
     }
 
     private static Dictionary<string, object> Map(object value) { return value as Dictionary<string, object>; }
+    private static Dictionary<string, object> ExistingHotkeys(Dictionary<string, object> config)
+    {
+        if (config == null) return null;
+        object direct;
+        if (config.TryGetValue("hotkeys", out direct)) return Map(direct);
+        object settingsValue; Dictionary<string, object> settings; object nested;
+        if (config.TryGetValue("settings", out settingsValue) && (settings = Map(settingsValue)) != null && settings.TryGetValue("hotkeys", out nested))
+            return Map(nested);
+        return null;
+    }
     private void LoadComputerNames()
     {
         if (existing == null) return;
@@ -381,19 +420,25 @@ internal sealed class SetupWindow : Form
             if (computers.TryGetValue("this-pc", out name)) thisName.Text = Convert.ToString(name);
             if (computers.TryGetValue("other-pc", out name)) otherName.Text = Convert.ToString(name);
         }
-        Dictionary<string, object> existingHotkeys;
-        hotkeys.Checked = existing.TryGetValue("hotkeys", out value) && (existingHotkeys = Map(value)) != null && existingHotkeys.Count > 0;
+        Dictionary<string, object> existingHotkeys = ExistingHotkeys(existing);
+        hotkeys.Checked = existingHotkeys != null && existingHotkeys.Count > 0;
         Dictionary<string, object> settings;
         if (existing.TryGetValue("settings", out value) && (settings = Map(value)) != null && settings.TryGetValue("startAtLogin", out name)) startAtLogin.Checked = Convert.ToBoolean(name);
+    }
+    private static void ApplyInputSelection(ComboBox box, string saved, Dictionary<string, string> candidates)
+    {
+        int index = Array.FindIndex(InputValues, delegate(string item) { return String.Equals(item, saved, StringComparison.OrdinalIgnoreCase); });
+        KeyValuePair<string, string> matching = candidates == null
+            ? new KeyValuePair<string, string>()
+            : candidates.FirstOrDefault(delegate(KeyValuePair<string, string> pair) { return String.Equals(pair.Value, saved, StringComparison.OrdinalIgnoreCase); });
+        box.Text = index >= 0 ? InputLabels[index] : !String.IsNullOrWhiteSpace(matching.Key) ? "Candidate: " + matching.Key + " [" + matching.Value + "]" : saved ?? "";
     }
     private ComboBox InputBox(string saved, Dictionary<string, string> candidates)
     {
         ComboBox box = new ComboBox { Dock = DockStyle.Top, Margin = new Padding(7, 15, 7, 8), DropDownStyle = ComboBoxStyle.DropDown };
         box.Items.AddRange(InputLabels);
         foreach (KeyValuePair<string, string> candidate in candidates) box.Items.Add("Candidate: " + candidate.Key + " [" + candidate.Value + "]");
-        int index = Array.IndexOf(InputValues, saved);
-        KeyValuePair<string, string> matching = candidates.FirstOrDefault(delegate(KeyValuePair<string, string> pair) { return String.Equals(pair.Value, saved, StringComparison.OrdinalIgnoreCase); });
-        box.Text = index >= 0 ? InputLabels[index] : !String.IsNullOrWhiteSpace(matching.Key) ? "Candidate: " + matching.Key + " [" + matching.Value + "]" : saved ?? "";
+        ApplyInputSelection(box, saved, candidates);
         return box;
     }
 
@@ -408,16 +453,26 @@ internal sealed class SetupWindow : Form
     private string ExistingInput(Dictionary<string, object> config, string profile, string stableId, string position)
     {
         if (config == null) return null;
-        object versionValue; int version = config.TryGetValue("schemaVersion", out versionValue) ? Convert.ToInt32(versionValue) : 1;
+        object versionValue; int version = config.TryGetValue("schemaVersion", out versionValue) && versionValue != null ? Convert.ToInt32(versionValue) : 1;
         object profilesValue, profileValue, input; Dictionary<string, object> profiles, inputs;
         if (!config.TryGetValue("profiles", out profilesValue) || (profiles = Map(profilesValue)) == null || !profiles.TryGetValue(profile, out profileValue) || (inputs = Map(profileValue)) == null) return null;
-        if (inputs.TryGetValue(stableId, out input)) return InputFromScene(input);
-        if (version < 2 && inputs.TryGetValue(position, out input)) return InputFromScene(input);
+        if (!String.IsNullOrEmpty(stableId) && inputs.TryGetValue(stableId, out input)) return InputFromScene(input);
+        object monitorsValue;
+        bool hasMonitors = config.TryGetValue("monitors", out monitorsValue) && Map(monitorsValue) != null;
+        bool hasPhysicalIds = inputs.Keys.Any(delegate(string key) { return StableIdPattern.IsMatch(key); });
+        if ((version < 2 || (!hasMonitors && !hasPhysicalIds)) && !String.IsNullOrEmpty(position) && inputs.TryGetValue(position, out input)) return InputFromScene(input);
         return null;
     }
     private static string InputFromScene(object value)
     {
-        Dictionary<string, object> scene = Map(value); object input; return scene != null && scene.TryGetValue("input", out input) ? Convert.ToString(input) : Convert.ToString(value);
+        if (value == null) return null;
+        Dictionary<string, object> scene = Map(value);
+        if (scene != null)
+        {
+            object input;
+            return scene.TryGetValue("input", out input) && input != null ? Convert.ToString(input) : null;
+        }
+        return Convert.ToString(value);
     }
     private Dictionary<string, object> ExistingMonitor(Dictionary<string, object> config, string stableId)
     {
@@ -525,8 +580,68 @@ internal sealed class SetupWindow : Form
         DialogResult result = dialog.ShowDialog(this); int index = choices.SelectedIndex; dialog.Dispose(); return result == DialogResult.OK && index >= 0 ? ids[index] : null;
     }
 
+    internal static string FindUniqueSerialRebind(Dictionary<string, object> existingConfig, MonitorRow row, HashSet<string> detectedIds)
+    {
+        if (existingConfig == null || row == null) return null;
+        if (!String.Equals(row.IdentityStatus, "edid-serial", StringComparison.OrdinalIgnoreCase)) return null;
+        if (String.IsNullOrWhiteSpace(row.StableId) || String.IsNullOrWhiteSpace(row.Serial)) return null;
+        object monitorsValue; Dictionary<string, object> savedMonitors;
+        if (!existingConfig.TryGetValue("monitors", out monitorsValue) || (savedMonitors = Map(monitorsValue)) == null) return null;
+        if (savedMonitors.Keys.Any(delegate(string key) { return String.Equals(key, row.StableId, StringComparison.OrdinalIgnoreCase); })) return null;
+        string liveSerial = row.Serial.Trim();
+        string liveModel = String.IsNullOrWhiteSpace(row.Model) ? null : row.Model.Trim();
+        List<string> matches = new List<string>();
+        foreach (KeyValuePair<string, object> entry in savedMonitors)
+        {
+            string savedId = entry.Key;
+            if (detectedIds != null && detectedIds.Any(delegate(string id) { return String.Equals(id, savedId, StringComparison.OrdinalIgnoreCase); })) continue;
+            Dictionary<string, object> savedMonitor = Map(entry.Value);
+            if (savedMonitor == null) continue;
+            if (!String.Equals(GetString(savedMonitor, "identityStatus"), "edid-serial", StringComparison.OrdinalIgnoreCase)) continue;
+            string savedSerial = GetString(savedMonitor, "serial");
+            if (String.IsNullOrWhiteSpace(savedSerial) || !String.Equals(savedSerial.Trim(), liveSerial, StringComparison.OrdinalIgnoreCase)) continue;
+            string savedModel = GetString(savedMonitor, "model");
+            if (!String.IsNullOrWhiteSpace(savedModel) && (liveModel == null || !String.Equals(savedModel.Trim(), liveModel, StringComparison.OrdinalIgnoreCase))) continue;
+            matches.Add(savedId);
+        }
+        return matches.Count == 1 ? matches[0] : null;
+    }
+
+    private bool OfferUniqueSerialRebinds()
+    {
+        if (preview || existing == null || rows.Count == 0) return false;
+        object monitorsValue; Dictionary<string, object> savedMonitors;
+        if (!existing.TryGetValue("monitors", out monitorsValue) || (savedMonitors = Map(monitorsValue)) == null) return false;
+        HashSet<string> detectedIds = new HashSet<string>(rows.Select(delegate(MonitorRow item) { return item.StableId; }), StringComparer.OrdinalIgnoreCase);
+        List<KeyValuePair<MonitorRow, string>> candidates = new List<KeyValuePair<MonitorRow, string>>();
+        Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (MonitorRow row in rows)
+        {
+            string oldId = FindUniqueSerialRebind(existing, row, detectedIds);
+            if (oldId == null) continue;
+            candidates.Add(new KeyValuePair<MonitorRow, string>(row, oldId));
+            int count;
+            counts[oldId] = counts.TryGetValue(oldId, out count) ? count + 1 : 1;
+        }
+        bool reboundAny = false;
+        foreach (KeyValuePair<MonitorRow, string> candidate in candidates)
+        {
+            if (counts[candidate.Value] != 1) continue;
+            MonitorRow row = candidate.Key;
+            string oldId = candidate.Value;
+            DialogResult replace = MessageBox.Show(this,
+                "Saved monitor '" + SavedMonitorLabel(savedMonitors, oldId) + "' (" + oldId + ") was not found at its previous ID, but '" + row.Model + "' at " + row.Position + " has the same EDID serial (" + row.Serial.Trim() + "). Replace the saved monitor mapping with this display? Its calibration will be reset.",
+                "Replace saved monitor", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (replace != DialogResult.Yes) continue;
+            RemapSavedMonitor(oldId, row.StableId);
+            reboundAny = true;
+        }
+        return reboundAny;
+    }
+
     private void RemapSavedMonitor(string oldId, string newId)
     {
+        if (existing == null) return;
         reboundIds.Add(oldId);
         object value; Dictionary<string, object> monitors, profiles;
         if (existing.TryGetValue("monitors", out value) && (monitors = Map(value)) != null && monitors.ContainsKey(oldId))
@@ -542,6 +657,25 @@ internal sealed class SetupWindow : Form
                 Dictionary<string, object> assignments = Map(profileValue);
                 if (assignments != null && assignments.ContainsKey(oldId)) { object assignment = assignments[oldId]; assignments.Remove(oldId); assignments[newId] = assignment; }
             }
+        }
+        MonitorRow row = rows.FirstOrDefault(delegate(MonitorRow item) { return String.Equals(item.StableId, newId, StringComparison.OrdinalIgnoreCase); });
+        if (row != null)
+        {
+            row.Loading = true;
+            try
+            {
+                Dictionary<string, object> savedMonitor = ExistingMonitor(existing, newId);
+                string savedLabel = savedMonitor == null ? null : GetString(savedMonitor, "label");
+                if (!String.IsNullOrWhiteSpace(savedLabel) && row.LabelBox != null) row.LabelBox.Text = savedLabel;
+                string thisSaved = ExistingInput(existing, "this-pc", newId, row.Position);
+                string otherSaved = ExistingInput(existing, "other-pc", newId, row.Position);
+                if (row.ThisInput != null) ApplyInputSelection(row.ThisInput, thisSaved, row.CandidateInputs);
+                if (row.OtherInput != null) ApplyInputSelection(row.OtherInput, otherSaved, row.CandidateInputs);
+                row.CalibrationStatus = "untested";
+                row.VerifiedAt = null;
+                if (row.CalibrationLabel != null) UpdateCalibrationLabel(row);
+            }
+            finally { row.Loading = false; }
         }
     }
 
@@ -603,16 +737,17 @@ internal sealed class SetupWindow : Form
 
     private string ReadInput(ComboBox box, string monitor)
     {
-        string text = box.Text.Trim(); int index = Array.FindIndex(InputLabels, delegate(string item) { return String.Equals(item, text, StringComparison.OrdinalIgnoreCase); });
+        string text = (box.Text ?? "").Trim(); int index = Array.FindIndex(InputLabels, delegate(string item) { return String.Equals(item, text, StringComparison.OrdinalIgnoreCase); });
         if (index >= 0) return InputValues[index];
-        Match candidate = Regex.Match(text, "^Candidate: .+ \\[(?<code>[^\\]]+)\\]$", RegexOptions.IgnoreCase);
+        Match candidate = Regex.Match(text, "\\ACandidate: .+ \\[(?<code>[^\\]]+)\\]\\z", RegexOptions.IgnoreCase);
         if (candidate.Success) return candidate.Groups["code"].Value.Trim().ToLowerInvariant();
         if (String.Equals(text, "HDMI (Samsung 0x05)", StringComparison.OrdinalIgnoreCase)) return "0x05";
         string normalized = text.ToLowerInvariant(); int rawCode;
-        if (Int32.TryParse(normalized, out rawCode) && rawCode >= 0 && rawCode <= 255) return normalized;
+        if (Regex.IsMatch(normalized, "\\A[0-9]{1,3}\\z") && Int32.TryParse(normalized, NumberStyles.None, CultureInfo.InvariantCulture, out rawCode) && rawCode >= 0 && rawCode <= 255)
+            return rawCode.ToString(CultureInfo.InvariantCulture);
         Dictionary<string, string> aliases = new Dictionary<string, string> { { "dp1", "displayport1" }, { "dp2", "displayport2" }, { "displayport", "displayport1" }, { "hdmi", "hdmi1" } };
         if (aliases.ContainsKey(normalized)) return aliases[normalized];
-        if (InputValues.Contains(normalized) || Regex.IsMatch(normalized, "^0x[0-9a-f]{1,2}$")) return normalized;
+        if (InputValues.Contains(normalized) || Regex.IsMatch(normalized, "\\A0x[0-9a-f]{1,2}\\z")) return normalized;
         throw new InvalidOperationException("Choose both input ports for " + monitor + ". Advanced users may type a verified hex code such as 0x05.");
     }
 
@@ -675,8 +810,9 @@ internal sealed class SetupWindow : Form
         preservedUndetectedCount = preserved.Count;
         profiles["this-pc"] = thisProfile; profiles["other-pc"] = otherProfile; result["profiles"] = profiles; result["monitors"] = monitors;
         Dictionary<string, object> configuredHotkeys = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-        if (result.TryGetValue("hotkeys", out value) && Map(value) != null)
-            foreach (KeyValuePair<string, object> pair in Map(value)) configuredHotkeys[pair.Key] = pair.Value;
+        Dictionary<string, object> savedHotkeys = ExistingHotkeys(result);
+        if (savedHotkeys != null)
+            foreach (KeyValuePair<string, object> pair in savedHotkeys) configuredHotkeys[pair.Key] = pair.Value;
         if (hotkeys.Checked)
         {
             // Defaults are offered only when no hotkeys exist; an existing set is never added to.
@@ -686,6 +822,7 @@ internal sealed class SetupWindow : Form
         result["hotkeys"] = configuredHotkeys;
         Dictionary<string, object> settings;
         if (!result.TryGetValue("settings", out value) || (settings = Map(value)) == null) settings = new Dictionary<string, object>();
+        settings.Remove("hotkeys");
         settings["startAtLogin"] = startAtLogin.Checked; result["settings"] = settings;
         result["profileCalibration"] = new Dictionary<string, object> { { "status", profileCalibrationStatus }, { "thisProfile", "this-pc" }, { "testProfile", "other-pc" }, { "verifiedAt", profileCalibrationVerifiedAt } };
         return result;
@@ -695,6 +832,27 @@ internal sealed class SetupWindow : Form
     {
         if (count <= 0) return "";
         return count == 1 ? " 1 saved monitor that was not detected kept its saved settings." : " " + count + " saved monitors that were not detected kept their saved settings.";
+    }
+
+    private static bool IsElevatedProcess()
+    {
+        try
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                return identity != null && new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+        }
+        catch { return false; }
+    }
+
+    internal static bool ShouldLaunchTrayAfterInstall(bool isElevated) { return !isElevated; }
+
+    internal static string InstallSuccessStatus(int preservedCount, bool isElevated)
+    {
+        string message = "Installed successfully. Use the Monitor Tools tray icon for profiles, individual screens, hotkeys, and diagnostics." + PreservedUndetectedMessage(preservedCount);
+        if (isElevated) message += " Setup is running as administrator, so Monitor Tools was not started automatically; start it from the Start Menu as your normal user.";
+        return message;
     }
 
     private async Task Install()
@@ -707,8 +865,10 @@ internal sealed class SetupWindow : Form
             SetBusy(true); status.Text = "Validating profiles and installing...";
             string arguments = BuildInstallArguments(configPath);
             await Task.Run(delegate { RunScript("Install.ps1", arguments); });
-            string tray = Path.Combine(destination, "app", "MonitorTools.exe"); if (File.Exists(tray)) Process.Start(new ProcessStartInfo(tray) { UseShellExecute = true, WorkingDirectory = destination });
-            finished = true; status.Text = "Installed successfully. Use the Monitor Tools tray icon for profiles, individual screens, hotkeys, and diagnostics." + PreservedUndetectedMessage(preservedUndetectedCount); openFolder.Visible = true; install.Text = "Finish";
+            bool elevated = IsElevatedProcess();
+            string tray = Path.Combine(destination, "app", "MonitorTools.exe");
+            if (ShouldLaunchTrayAfterInstall(elevated) && File.Exists(tray)) Process.Start(new ProcessStartInfo(tray) { UseShellExecute = true, WorkingDirectory = destination });
+            finished = true; status.Text = InstallSuccessStatus(preservedUndetectedCount, elevated); openFolder.Visible = true; install.Text = "Finish";
         }
         catch (Exception error)
         {

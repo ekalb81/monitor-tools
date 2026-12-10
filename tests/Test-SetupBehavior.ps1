@@ -120,6 +120,9 @@ function Invoke-Rebind {
         $newRow = Add-Monitor $window 'right' 'id-eeeeeeeeeeeeeeeeeeee' $existing
         # The Identify flow calls this after the user confirms the replacement.
         [void](Invoke-Member $window 'RemapSavedMonitor' @('id-dddddddddddddddddddd', 'id-eeeeeeeeeeeeeeeeeeee'))
+        Assert-Equal ([string]$newRow.GetType().GetField('LabelBox', (Get-Flags)).GetValue($newRow).Text) 'Old' 'RemapSavedMonitor copies the saved monitor label into LabelBox'
+        Assert-Equal ([string]$newRow.GetType().GetField('ThisInput', (Get-Flags)).GetValue($newRow).Text) 'DisplayPort 1' 'RemapSavedMonitor populates ThisInput'
+        Assert-Equal ([string]$newRow.GetType().GetField('OtherInput', (Get-Flags)).GetValue($newRow).Text) 'HDMI 1' 'RemapSavedMonitor populates OtherInput'
         $newRow.GetType().GetField('ThisInput', (Get-Flags)).GetValue($newRow).Text = 'DisplayPort 1'
         $newRow.GetType().GetField('OtherInput', (Get-Flags)).GetValue($newRow).Text = 'HDMI 1'
         $result = Invoke-Build $window
@@ -160,22 +163,34 @@ function Invoke-Hotkeys {
     try {
         $hotkeyBox = [Windows.Forms.CheckBox](Get-Field $window 'hotkeys')
         $cases = @(
-            @{ Json = '"hotkeys":{"split":"Ctrl+Alt+9"}'; Checked = $true; Expected = 'split=Ctrl+Alt+9'; Message = 'An existing hotkey set is never added to' },
-            @{ Json = '"hotkeys":{"this-pc":"Ctrl+Shift+1"}'; Checked = $true; Expected = 'this-pc=Ctrl+Shift+1'; Message = 'A partial default set is not completed' },
-            @{ Json = '"hotkeys":{}'; Checked = $true; Expected = 'other-pc=Ctrl+Alt+2,this-pc=Ctrl+Alt+1'; Message = 'Defaults are added when the section is empty' },
-            @{ Json = '"settings":{}'; Checked = $true; Expected = 'other-pc=Ctrl+Alt+2,this-pc=Ctrl+Alt+1'; Message = 'Defaults are added when the section is absent' },
-            @{ Json = '"hotkeys":{"split":"Ctrl+Alt+9"}'; Checked = $false; Expected = ''; Message = 'Unchecking hotkeys clears them' }
+            @{ Json = '"hotkeys":{"split":"Ctrl+Alt+9"}'; Checked = $true; Expected = 'split=Ctrl+Alt+9'; ExpectedInitialChecked = $true; Message = 'An existing hotkey set is never added to' },
+            @{ Json = '"hotkeys":{"this-pc":"Ctrl+Shift+1"}'; Checked = $true; Expected = 'this-pc=Ctrl+Shift+1'; ExpectedInitialChecked = $true; Message = 'A partial default set is not completed' },
+            @{ Json = '"hotkeys":{}'; Checked = $true; Expected = 'other-pc=Ctrl+Alt+2,this-pc=Ctrl+Alt+1'; ExpectedInitialChecked = $false; Message = 'Defaults are added when the section is empty' },
+            @{ Json = '"settings":{}'; Checked = $true; Expected = 'other-pc=Ctrl+Alt+2,this-pc=Ctrl+Alt+1'; ExpectedInitialChecked = $false; Message = 'Defaults are added when the section is absent' },
+            @{ Json = '"hotkeys":{"split":"Ctrl+Alt+9"}'; Checked = $false; Expected = ''; ExpectedInitialChecked = $true; Message = 'Unchecking hotkeys clears them' },
+            @{ Json = '"settings":{"hotkeys":{"this-pc":"Ctrl+Shift+1"}}'; Checked = $true; Expected = 'this-pc=Ctrl+Shift+1'; ExpectedInitialChecked = $true; Message = 'Legacy settings.hotkeys is read when top-level hotkeys is absent' },
+            @{ Json = '"settings":{"hotkeys":{"this-pc":"Ctrl+Shift+1"}}'; Checked = $false; Expected = ''; ExpectedInitialChecked = $true; Message = 'Unchecking hotkeys clears legacy settings.hotkeys too' },
+            @{ Json = '"hotkeys":{},"settings":{"hotkeys":{"this-pc":"Ctrl+Alt+9"}}'; Checked = $false; Expected = ''; ExpectedInitialChecked = $false; Message = 'Empty top-level hotkeys shadows legacy settings.hotkeys' },
+            @{ Json = '"hotkeys":null,"settings":{"hotkeys":{"this-pc":"Ctrl+Alt+9"}}'; Checked = $false; Expected = ''; ExpectedInitialChecked = $false; Message = 'Null top-level hotkeys shadows legacy settings.hotkeys' }
         )
         foreach ($case in $cases) {
             $existing = ConvertFrom-TestJson ('{"schemaVersion":2,"profiles":{"this-pc":{"id-a":"displayport1"},"other-pc":{"id-a":"hdmi1"}},' + $case.Json + '}')
             Set-Field $window 'existing' $existing
+            $hotkeyBox.Checked = $false
+            [void](Invoke-Member $window 'LoadComputerNames')
+            Assert-Equal ([bool]$hotkeyBox.Checked) ([bool]$case.ExpectedInitialChecked) ("LoadComputerNames hotkey checkbox state: $($case.Message)")
             [void](Invoke-Member $window 'ResetTable')
             [void](Add-Monitor $window 'center' 'id-a' $existing)
             $hotkeyBox.Checked = $case.Checked
-            $hotkeys = Get-Map (Invoke-Build $window) 'hotkeys'
+            $built = Invoke-Build $window
+            $hotkeys = Get-Map $built 'hotkeys'
             $actual = (@($hotkeys.Keys | Sort-Object | ForEach-Object { "$_=$($hotkeys[$_])" }) -join ',')
             Assert-Equal $actual $case.Expected $case.Message
+            $settings = Get-Map $built 'settings'
+            Assert-True (-not $settings.ContainsKey('hotkeys')) ("settings.hotkeys must be removed when saving: $($case.Message)")
         }
+        $existingHotkeysMethod = (Get-SetupType).GetMethod('ExistingHotkeys', (Get-Flags))
+        Assert-True ($null -eq $existingHotkeysMethod.Invoke($null, [object[]]@($null))) 'ExistingHotkeys handles null config'
     }
     finally { $window.Dispose() }
 }
@@ -355,6 +370,178 @@ function Invoke-ConfigPrecedence {
     }
 }
 
+function Invoke-SerialRebind {
+    $setupType = Get-SetupType
+    $assembly = $setupType.Assembly
+    $rowType = $assembly.GetType('MonitorRow', $true)
+    $findMethod = $setupType.GetMethod('FindUniqueSerialRebind', (Get-Flags))
+
+    $newRowObj = [Activator]::CreateInstance($rowType, $true)
+    $rowType.GetField('StableId', (Get-Flags)).SetValue($newRowObj, 'id-eeeeeeeeeeeeeeeeeeee')
+    $rowType.GetField('IdentityStatus', (Get-Flags)).SetValue($newRowObj, 'edid-serial')
+    $rowType.GetField('Serial', (Get-Flags)).SetValue($newRowObj, ' SN100 ')
+    $rowType.GetField('Model', (Get-Flags)).SetValue($newRowObj, 'Samsung G60SD')
+
+    $detected = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [void]$detected.Add('id-eeeeeeeeeeeeeeeeeeee')
+
+    # Unique match with trimmed serial and matching model.
+    $uniqueConfig = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"identityStatus":"edid-serial","serial":"SN100","model":"Samsung G60SD"},"id-ffffffffffffffffffff":{"identityStatus":"edid-serial","serial":"SN200","model":"Samsung G60SD"}}}'
+    Assert-Equal ([string]$findMethod.Invoke($null, [object[]]@($uniqueConfig, $newRowObj, $detected.PSObject.BaseObject))) 'id-dddddddddddddddddddd' 'Unique saved serial match is returned'
+
+    # Saved entry with no model recorded matches on serial alone.
+    $noModelConfig = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"identityStatus":"edid-serial","serial":"SN100"}}}'
+    Assert-Equal ([string]$findMethod.Invoke($null, [object[]]@($noModelConfig, $newRowObj, $detected.PSObject.BaseObject))) 'id-dddddddddddddddddddd' 'Saved monitor without model matches on serial'
+
+    # Model mismatch does not match.
+    $modelMismatch = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"identityStatus":"edid-serial","serial":"SN100","model":"Different Model"}}}'
+    Assert-True ($null -eq $findMethod.Invoke($null, [object[]]@($modelMismatch, $newRowObj, $detected.PSObject.BaseObject))) 'Model mismatch prevents serial rebind'
+
+    # Ambiguous saved entries (two undetected monitors sharing serial & model) return null.
+    $ambiguousConfig = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"identityStatus":"edid-serial","serial":"SN100","model":"Samsung G60SD"},"id-ffffffffffffffffffff":{"identityStatus":"edid-serial","serial":"SN100","model":"Samsung G60SD"}}}'
+    Assert-True ($null -eq $findMethod.Invoke($null, [object[]]@($ambiguousConfig, $newRowObj, $detected.PSObject.BaseObject))) 'Ambiguous saved serial entries do not match'
+
+    # Live ID already bound in monitors does not offer rebind.
+    $alreadyBound = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"identityStatus":"edid-serial","serial":"SN100"},"id-eeeeeeeeeeeeeeeeeeee":{"identityStatus":"edid-serial","serial":"SN100"}}}'
+    Assert-True ($null -eq $findMethod.Invoke($null, [object[]]@($alreadyBound, $newRowObj, $detected.PSObject.BaseObject))) 'Already-bound live ID does not trigger serial rebind'
+
+    # Saved ID that is currently detected does not match.
+    $detectedWithOld = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    [void]$detectedWithOld.Add('id-eeeeeeeeeeeeeeeeeeee')
+    [void]$detectedWithOld.Add('id-dddddddddddddddddddd')
+    Assert-True ($null -eq $findMethod.Invoke($null, [object[]]@($uniqueConfig, $newRowObj, $detectedWithOld.PSObject.BaseObject))) 'Detected saved ID is not treated as missing'
+
+    # Connection-fallback saved entry or non-edid-serial live row never matches.
+    $fallbackSaved = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"identityStatus":"connection-fallback","serial":"SN100"}}}'
+    Assert-True ($null -eq $findMethod.Invoke($null, [object[]]@($fallbackSaved, $newRowObj, $detected.PSObject.BaseObject))) 'Connection-fallback saved monitor never matches by serial'
+
+    # RemapSavedMonitor populates UI controls while Loading = true and resets row calibration.
+    $window = New-SetupWindow
+    try {
+        $existing = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-dddddddddddddddddddd":{"label":"Moved Left","identityStatus":"edid-serial","serial":"SN100","model":"Samsung G60SD","calibration":{"status":"verified","verifiedAt":"2026-01-01T00:00:00Z"}}},"profiles":{"this-pc":{"id-dddddddddddddddddddd":{"input":"0x05","brightness":45}},"other-pc":{"id-dddddddddddddddddddd":"displayport1"}}}'
+        Set-Field $window 'existing' $existing
+        Set-Field $window 'profileCalibrationStatus' 'verified'
+        $monitor = ConvertFrom-TestJson '{"Position":"left","StableId":"id-eeeeeeeeeeeeeeeeeeee","IdentityStatus":"edid-serial","Model":"Samsung G60SD","Serial":"SN100","DevicePath":"path-new","CandidateInputs":{"HDMI (G60SD)":"0x05"},"MonitorLeft":0,"MonitorTop":0,"MonitorRight":1920,"MonitorBottom":1080}'
+        [void](Invoke-Member $window 'AddRow' @($monitor, $existing))
+        $row = ([Collections.IList](Get-Field $window 'rows'))[0]
+        $rowType.GetField('CalibrationStatus', (Get-Flags)).SetValue($row, 'verified')
+        $rowType.GetField('VerifiedAt', (Get-Flags)).SetValue($row, '2026-01-01T00:00:00Z')
+
+        [void](Invoke-Member $window 'RemapSavedMonitor' @('id-dddddddddddddddddddd', 'id-eeeeeeeeeeeeeeeeeeee'))
+        Assert-Equal ([string]$rowType.GetField('LabelBox', (Get-Flags)).GetValue($row).Text) 'Moved Left' 'RemapSavedMonitor copies saved label'
+        Assert-Equal ([string]$rowType.GetField('ThisInput', (Get-Flags)).GetValue($row).Text) 'Candidate: HDMI (G60SD) [0x05]' 'RemapSavedMonitor formats candidate input in ThisInput'
+        Assert-Equal ([string]$rowType.GetField('OtherInput', (Get-Flags)).GetValue($row).Text) 'DisplayPort 1' 'RemapSavedMonitor populates OtherInput'
+        Assert-Equal ([string]$rowType.GetField('CalibrationStatus', (Get-Flags)).GetValue($row)) 'untested' 'RemapSavedMonitor resets row calibration status'
+        Assert-True ($null -eq $rowType.GetField('VerifiedAt', (Get-Flags)).GetValue($row)) 'RemapSavedMonitor clears row verifiedAt'
+        Assert-Equal ([string]$rowType.GetField('CalibrationLabel', (Get-Flags)).GetValue($row).Text) 'Untested' 'RemapSavedMonitor updates calibration label'
+        Assert-True (-not [bool]$rowType.GetField('Loading', (Get-Flags)).GetValue($row)) 'RemapSavedMonitor restores Loading to false'
+        Assert-Equal ([string](Get-Field $window 'profileCalibrationStatus')) 'verified' 'Loading=true suppresses InvalidateCalibration while copying controls'
+
+        $built = Invoke-Build $window
+        $builtThis = Get-Map (Get-Map $built 'profiles') 'this-pc'
+        $scene = [Collections.Generic.Dictionary[string, object]]$builtThis['id-eeeeeeeeeeeeeeeeeeee']
+        Assert-Equal ([string]$scene['input']) '0x05' 'Remapped scene input survives build'
+        Assert-Equal ([int]$scene['brightness']) 45 'Remapped scene brightness survives build'
+        Assert-Equal ([string]([Collections.Generic.Dictionary[string, object]](Get-Map $built 'monitors')['id-eeeeeeeeeeeeeeeeeeee'])['label']) 'Moved Left' 'Remapped label survives build'
+    }
+    finally { $window.Dispose() }
+}
+
+function Invoke-Schema2AndScene {
+    $window = New-SetupWindow
+    try {
+        # Schema 2 without monitors map and without physical IDs falls back to position.
+        $legacySchema2 = ConvertFrom-TestJson '{"schemaVersion":2,"profiles":{"this-pc":{"left":"hdmi1"},"other-pc":{"left":"displayport1"}}}'
+        Set-Field $window 'existing' $legacySchema2
+        $rowFallback = Add-Monitor $window 'left' 'id-aaaaaaaaaaaaaaaaaaaa' $legacySchema2
+        $rowType = $rowFallback.GetType()
+        Assert-Equal ([string]$rowType.GetField('ThisInput', (Get-Flags)).GetValue($rowFallback).Text) 'HDMI 1' 'Schema-2 config without monitors or physical IDs falls back to position (this-pc)'
+        Assert-Equal ([string]$rowType.GetField('OtherInput', (Get-Flags)).GetValue($rowFallback).Text) 'DisplayPort 1' 'Schema-2 config without monitors or physical IDs falls back to position (other-pc)'
+
+        # Schema 2 with monitors map does NOT fall back to position.
+        [void](Invoke-Member $window 'ResetTable')
+        $withMonitors = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-bbbbbbbbbbbbbbbbbbbb":{"label":"B"}},"profiles":{"this-pc":{"left":"hdmi1"},"other-pc":{"left":"displayport1"}}}'
+        Set-Field $window 'existing' $withMonitors
+        $rowWithMonitors = Add-Monitor $window 'left' 'id-aaaaaaaaaaaaaaaaaaaa' $withMonitors
+        Assert-Equal ([string]$rowType.GetField('ThisInput', (Get-Flags)).GetValue($rowWithMonitors).Text) '' 'Schema-2 config with monitors map does not fall back to position'
+
+        # Schema 2 without monitors map, but with a physical ID key, does NOT fall back to position.
+        [void](Invoke-Member $window 'ResetTable')
+        $withPhysicalId = ConvertFrom-TestJson '{"schemaVersion":2,"profiles":{"this-pc":{"id-bbbbbbbbbbbbbbbbbbbb":"hdmi2","left":"hdmi1"},"other-pc":{"id-bbbbbbbbbbbbbbbbbbbb":"displayport1","left":"displayport1"}}}'
+        Set-Field $window 'existing' $withPhysicalId
+        $rowWithId = Add-Monitor $window 'left' 'id-aaaaaaaaaaaaaaaaaaaa' $withPhysicalId
+        Assert-Equal ([string]$rowType.GetField('ThisInput', (Get-Flags)).GetValue($rowWithId).Text) '' 'Schema-2 config with physical ID keys does not fall back to position'
+
+        # M6: InputFromScene returns null when input is absent from a scene object.
+        $inputFromScene = (Get-SetupType).GetMethod('InputFromScene', (Get-Flags))
+        $sceneNoInput = ConvertFrom-TestJson '{"brightness":30,"volume":10}'
+        Assert-True ($null -eq $inputFromScene.Invoke($null, [object[]]@($sceneNoInput))) 'InputFromScene returns null when input is absent'
+        $sceneNullInput = ConvertFrom-TestJson '{"input":null,"brightness":30}'
+        Assert-True ($null -eq $inputFromScene.Invoke($null, [object[]]@($sceneNullInput))) 'InputFromScene returns null when input is null'
+        $sceneWithInput = ConvertFrom-TestJson '{"input":"0x05","brightness":30}'
+        Assert-Equal ([string]$inputFromScene.Invoke($null, [object[]]@($sceneWithInput))) '0x05' 'InputFromScene extracts scene input when present'
+
+        [void](Invoke-Member $window 'ResetTable')
+        $noInputSceneCfg = ConvertFrom-TestJson '{"schemaVersion":2,"monitors":{"id-aaaaaaaaaaaaaaaaaaaa":{"label":"A"}},"profiles":{"this-pc":{"id-aaaaaaaaaaaaaaaaaaaa":{"brightness":30}},"other-pc":{"id-aaaaaaaaaaaaaaaaaaaa":"hdmi1"}}}'
+        Set-Field $window 'existing' $noInputSceneCfg
+        $rowScene = Add-Monitor $window 'left' 'id-aaaaaaaaaaaaaaaaaaaa' $noInputSceneCfg
+        Assert-Equal ([string]$rowType.GetField('ThisInput', (Get-Flags)).GetValue($rowScene).Text) '' 'Input-less scene renders empty input instead of Dictionary type name'
+    }
+    finally { $window.Dispose() }
+}
+
+function Invoke-InputQuotingAdmin {
+    $setupType = Get-SetupType
+    $quoteMethod = $setupType.GetMethod('Quote', (Get-Flags))
+    Assert-Equal ([string]$quoteMethod.Invoke($null, [object[]]@('C:\Program Files\Monitor Tools\'))) '"C:\Program Files\Monitor Tools\\"' 'Quote doubles trailing backslash'
+    Assert-Equal ([string]$quoteMethod.Invoke($null, [object[]]@('C:\dir\\'))) '"C:\dir\\\\"' 'Quote doubles multiple trailing backslashes'
+    Assert-Equal ([string]$quoteMethod.Invoke($null, [object[]]@('say "hi"'))) '"say \"hi\""' 'Quote escapes embedded quotes'
+    Assert-Equal ([string]$quoteMethod.Invoke($null, [object[]]@('trail\"'))) '"trail\\\""' 'Quote doubles backslashes before embedded quote'
+    Assert-Equal ([string]$quoteMethod.Invoke($null, [object[]]@(''))) '""' 'Quote handles empty string'
+
+    $shouldLaunch = $setupType.GetMethod('ShouldLaunchTrayAfterInstall', (Get-Flags))
+    Assert-True (-not [bool]$shouldLaunch.Invoke($null, [object[]]@($true))) 'Elevated setup skips launching tray app'
+    Assert-True ([bool]$shouldLaunch.Invoke($null, [object[]]@($false))) 'Standard-user setup allows launching tray app'
+    $statusMethod = $setupType.GetMethod('InstallSuccessStatus', (Get-Flags))
+    $elevatedText = [string]$statusMethod.Invoke($null, [object[]]@([int]0, [bool]$true))
+    Assert-True ($elevatedText.Contains('Start Menu') -and $elevatedText.Contains('administrator')) "Elevated status explains Start Menu launch: $elevatedText"
+    $normalText = [string]$statusMethod.Invoke($null, [object[]]@([int]0, [bool]$false))
+    Assert-True (-not $normalText.Contains('administrator')) 'Standard-user status omits elevation warning'
+
+    $window = New-SetupWindow
+    try {
+        $readInput = $setupType.GetMethod('ReadInput', (Get-Flags))
+        $box = New-Object Windows.Forms.ComboBox
+        try {
+            foreach ($pair in @(
+                @('17', '17'),
+                @('015', '15'),
+                @('0', '0'),
+                @('255', '255'),
+                @(' 0x05 ', '0x05'),
+                @('0X1B', '0x1b'),
+                @('dp1', 'displayport1'),
+                @('HDMI 1', 'hdmi1'),
+                @('HDMI (Samsung 0x05)', '0x05'),
+                @('Candidate: HDMI (G60SD) [0x05]', '0x05')
+            )) {
+                $box.Text = $pair[0]
+                $actual = [string]$readInput.Invoke($window, [object[]]@($box.PSObject.BaseObject, 'left'))
+                Assert-Equal $actual $pair[1] "ReadInput accepts '$($pair[0])'"
+            }
+            foreach ($bad in @('+15', '-1', '0015', '256', '0x100', '', '   ', '1.5', ([string][char]0x0661 + [char]0x0665))) {
+                $box.Text = $bad
+                $threw = $false
+                try { [void]$readInput.Invoke($window, [object[]]@($box.PSObject.BaseObject, 'left')) }
+                catch { $threw = $true }
+                Assert-True $threw "ReadInput rejects '$bad'"
+            }
+        }
+        finally { $box.Dispose() }
+    }
+    finally { $window.Dispose() }
+}
+
 function Invoke-Scenario {
     switch ($Scenario) {
         'unreadable' { Invoke-Unreadable }
@@ -365,6 +552,9 @@ function Invoke-Scenario {
         'hotkeys' { Invoke-Hotkeys }
         'snapshot' { Invoke-Snapshot }
         'detect-snapshot' { Invoke-DetectSnapshot }
+        'serial-rebind' { Invoke-SerialRebind }
+        'schema2-scene' { Invoke-Schema2AndScene }
+        'input-quoting-admin' { Invoke-InputQuotingAdmin }
         default { throw "Unknown setup scenario '$Scenario'." }
     }
 }
@@ -390,7 +580,7 @@ try {
     $failures = New-Object Collections.Generic.List[string]
     $hostPath = (Get-Process -Id $PID).Path
     $quote = { param([string]$Value) '"' + $Value.Replace('"', '\"') + '"' }
-    foreach ($name in @('undetected', 'rebind', 'legacy-positions', 'hotkeys', 'snapshot', 'detect-snapshot', 'unreadable', 'config-precedence')) {
+    foreach ($name in @('undetected', 'rebind', 'legacy-positions', 'hotkeys', 'snapshot', 'detect-snapshot', 'unreadable', 'config-precedence', 'serial-rebind', 'schema2-scene', 'input-quoting-admin')) {
         $workRoot = Join-Path $testRoot $name
         [void][IO.Directory]::CreateDirectory($workRoot)
         $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File ' + (& $quote $PSCommandPath) + ' -Scenario ' + (& $quote $name) +

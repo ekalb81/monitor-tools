@@ -30,7 +30,15 @@ catch {
     $failure = $_
     try {
         if ([string]::IsNullOrWhiteSpace($LogPath)) {
-            $LogPath = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Monitor Tools\last-error.log"
+            if (Get-Command Get-MonitorToolsLogDirectory -ErrorAction SilentlyContinue) {
+                $LogPath = Join-Path (Get-MonitorToolsLogDirectory) 'last-error.log'
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace($env:MONITOR_TOOLS_LOG_DIRECTORY)) {
+                $LogPath = Join-Path $env:MONITOR_TOOLS_LOG_DIRECTORY 'last-error.log'
+            }
+            else {
+                $LogPath = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Monitor Tools\logs\last-error.log"
+            }
         }
         $logFile = [System.IO.Path]::GetFullPath($LogPath)
         [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($logFile))

@@ -8,6 +8,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $switchPath = Join-Path $repoRoot "Switch-MonitorInput.ps1"
 $installerPath = Join-Path $repoRoot "Install-ProfileHotkeys.ps1"
 $launcherPath = Join-Path $repoRoot "Run-Profile.ps1"
+$repairPath = Join-Path $repoRoot "Repair.ps1"
 $configPath = Join-Path $repoRoot "monitor-profiles.json"
 
 function Assert-Equal {
@@ -32,7 +33,7 @@ function Assert-HandlesReleased {
         ([MockDdcCiForTests]::Acquired -join ',') "Every acquired handle must be released exactly once"
 }
 
-foreach ($path in @($switchPath, $installerPath, $launcherPath)) {
+foreach ($path in @($switchPath, $installerPath, $launcherPath, $repairPath)) {
     $tokens = $null
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$parseErrors)
@@ -123,8 +124,11 @@ foreach ($profile in @('this-pc', 'other-pc')) {
 Write-Output 'PASS: successful switches, saving, and profile previews'
 
 [MockDdcCiForTests]::Reset(2)
-[MockDdcCiForTests]::Capabilities = 'vcp(60(GG))'
-Assert-Throws { & $switchScript -List -IncludeCapabilities -ConfigPath $configPath } '*recognizable digits*'
+if (-not $source.Contains('$labels = Get-PositionLabels $inventory')) {
+    throw 'Inventory failure injection marker changed; refusing to run handle cleanup test.'
+}
+$failingSwitchScript = [scriptblock]::Create($source.Replace('$labels = Get-PositionLabels $inventory', 'throw "Injected inventory failure"'))
+Assert-Throws { & $failingSwitchScript -List -ConfigPath $configPath } '*Injected inventory failure*'
 Assert-Equal ([MockDdcCiForTests]::Acquired.Count) 2 'Failure must occur after acquisition'
 Assert-HandlesReleased
 
@@ -198,6 +202,23 @@ try {
     # A directory cannot be used as a log file. Preserve the switching error anyway.
     Assert-Throws { & $testLauncher -Profile other-pc -LogPath $testDirectory } "*Monitor target 'center' was not found*"
     Assert-HandlesReleased
+
+    $defaultLogDir = Join-Path $testDirectory 'default-logs'
+    $previousLogDirectory = $env:MONITOR_TOOLS_LOG_DIRECTORY
+    try {
+        $env:MONITOR_TOOLS_LOG_DIRECTORY = $defaultLogDir
+        [MockDdcCiForTests]::Reset(2)
+        Assert-Throws { & $testLauncher -Profile other-pc -WhatIf } "*Monitor target 'center' was not found*"
+        $defaultLogFile = Join-Path $defaultLogDir 'last-error.log'
+        Assert-Equal (Test-Path -LiteralPath $defaultLogFile -PathType Leaf) $true 'Default error log must be written under MONITOR_TOOLS_LOG_DIRECTORY'
+        $defaultLogText = Get-Content -LiteralPath $defaultLogFile -Raw
+        Assert-Equal ($defaultLogText.Contains('Profile: other-pc')) $true 'Default error log must identify profile'
+        Assert-Equal ($defaultLogText.Contains("Monitor target 'center' was not found")) $true 'Default error log must include original error'
+        Assert-HandlesReleased
+    }
+    finally {
+        $env:MONITOR_TOOLS_LOG_DIRECTORY = $previousLogDirectory
+    }
 }
 finally {
     # Delete only this run's explicitly created temporary directory.
@@ -210,6 +231,111 @@ finally {
     Remove-Item -LiteralPath $resolvedTestDirectory -Recurse -Force
 }
 Write-Output 'PASS: launcher previews, configuration, saving, and failure logging'
+
+# Self-contained Repair.ps1 manifest checks and command-line escaping.
+$repairTestDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("monitor-tools-repair-tests-" + [Guid]::NewGuid().ToString('N'))
+[void][System.IO.Directory]::CreateDirectory($repairTestDirectory)
+try {
+    $repairAppDirectory = Join-Path $repairTestDirectory 'app'
+    [void][System.IO.Directory]::CreateDirectory($repairAppDirectory)
+    $repairCopy = Join-Path $repairAppDirectory 'Repair.ps1'
+    Copy-Item -LiteralPath $repairPath -Destination $repairCopy
+    $repairReadme = Join-Path $repairAppDirectory 'README.md'
+    $repairSetup = Join-Path $repairAppDirectory 'Setup.exe'
+    $repairManifestPath = Join-Path $repairAppDirectory 'install-manifest.json'
+    $repairRecordPath = Join-Path $repairTestDirectory 'repair-launch.json'
+    $outsideFile = Join-Path $repairTestDirectory 'outside.txt'
+    [System.IO.File]::WriteAllText($outsideFile, 'outside')
+    [System.IO.File]::WriteAllText($repairReadme, 'readme-v1')
+    [System.IO.File]::WriteAllBytes($repairSetup, [byte[]](1, 2, 3, 4))
+
+    $getTestSha256 = {
+        param([string]$FilePath)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($FilePath))).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+    }
+    $writeManifest = {
+        param([string]$Product, [object[]]$Files)
+        $payload = [ordered]@{
+            product = $Product
+            version = '2.1.1'
+            files = $Files
+        } | ConvertTo-Json -Depth 5
+        [System.IO.File]::WriteAllText($repairManifestPath, $payload)
+    }
+
+    $readmeHash = & $getTestSha256 $repairReadme
+    $setupHash = & $getTestSha256 $repairSetup
+    & $writeManifest 'Monitor Tools' @(
+        @{ path = 'README.md'; sha256 = $readmeHash },
+        @{ path = 'Setup.exe'; sha256 = $setupHash }
+    )
+    & $repairCopy -VerifyOnly -Quiet
+
+    # Tampered Setup.exe must fail verification and must never execute.
+    [System.IO.File]::WriteAllBytes($repairSetup, [byte[]](9, 9, 9, 9))
+    Assert-Throws { & $repairCopy -VerifyOnly -Quiet } '*failed verification*'
+    Assert-Throws { & $repairCopy -Quiet -TestLaunchRecordPath $repairRecordPath } '*failed SHA-256 verification*'
+    Assert-Equal (Test-Path -LiteralPath $repairRecordPath) $false 'Tampered Setup.exe must not be launched'
+    [System.IO.File]::WriteAllBytes($repairSetup, [byte[]](1, 2, 3, 4))
+
+    # Setup.exe absent from manifest must fail verification and must never execute even when another file is tampered.
+    & $writeManifest 'Monitor Tools' @(
+        @{ path = 'README.md'; sha256 = $readmeHash }
+    )
+    Assert-Throws { & $repairCopy -VerifyOnly -Quiet } '*failed verification*'
+    [System.IO.File]::WriteAllText($repairReadme, 'tampered')
+    Assert-Throws { & $repairCopy -Quiet -TestLaunchRecordPath $repairRecordPath } '*missing from install-manifest.json*'
+    Assert-Equal (Test-Path -LiteralPath $repairRecordPath) $false 'Setup.exe absent from manifest must not be launched'
+    [System.IO.File]::WriteAllText($repairReadme, 'readme-v1')
+
+    # Foreign product manifest must be rejected immediately.
+    & $writeManifest 'Foreign Product' @(
+        @{ path = 'README.md'; sha256 = $readmeHash },
+        @{ path = 'Setup.exe'; sha256 = $setupHash }
+    )
+    Assert-Throws { & $repairCopy -VerifyOnly -Quiet } '*not a Monitor Tools manifest*'
+    Assert-Throws { & $repairCopy -Quiet -TestLaunchRecordPath $repairRecordPath } '*not a Monitor Tools manifest*'
+    Assert-Equal (Test-Path -LiteralPath $repairRecordPath) $false 'Foreign product manifest must not launch Setup.exe'
+
+    # Path traversal and blank manifest paths must be rejected immediately.
+    $outsideHash = & $getTestSha256 $outsideFile
+    & $writeManifest 'Monitor Tools' @(
+        @{ path = '..\outside.txt'; sha256 = $outsideHash },
+        @{ path = 'Setup.exe'; sha256 = $setupHash }
+    )
+    Assert-Throws { & $repairCopy -VerifyOnly -Quiet } '*outside the application directory*'
+    Assert-Throws { & $repairCopy -Quiet -TestLaunchRecordPath $repairRecordPath } '*outside the application directory*'
+    & $writeManifest 'Monitor Tools' @(
+        @{ path = '   '; sha256 = $readmeHash },
+        @{ path = 'Setup.exe'; sha256 = $setupHash }
+    )
+    Assert-Throws { & $repairCopy -VerifyOnly -Quiet } '*blank manifest path*'
+
+    # Command-line argument quoting must escape trailing backslashes and backslashes before quotes.
+    $repairAst = [System.Management.Automation.Language.Parser]::ParseFile($repairPath, [ref]$null, [ref]$null)
+    $quoteFn = $repairAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Format-CommandLineArgument'
+    }, $true)
+    Assert-Equal ($null -ne $quoteFn) $true 'Repair.ps1 must define Format-CommandLineArgument'
+    $quoteScript = [scriptblock]::Create("param([AllowEmptyString()][string]`$Value)`n$($quoteFn.Extent.Text)`nFormat-CommandLineArgument -Value `$Value")
+    Assert-Equal (& $quoteScript -Value 'C:\Monitor Tools') '"C:\Monitor Tools"' 'Plain path quoting'
+    Assert-Equal (& $quoteScript -Value 'C:\') '"C:\\"' 'Drive root trailing backslash escaping'
+    Assert-Equal (& $quoteScript -Value 'C:\Monitor Tools\') '"C:\Monitor Tools\\"' 'Directory trailing backslash escaping'
+    Assert-Equal (& $quoteScript -Value 'a\"b\\') '"a\\\"b\\\\"' 'Embedded quote and trailing backslash escaping'
+}
+finally {
+    $resolvedRepairDirectory = [System.IO.Path]::GetFullPath($repairTestDirectory)
+    $temporaryRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+    if (-not $resolvedRepairDirectory.StartsWith($temporaryRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        (Split-Path -Leaf $resolvedRepairDirectory) -notmatch '^monitor-tools-repair-tests-[0-9a-f]{32}$') {
+        throw 'Refusing to remove a path outside this test run.'
+    }
+    Remove-Item -LiteralPath $resolvedRepairDirectory -Recurse -Force
+}
+Write-Output 'PASS: repair manifest validation, Setup.exe verification, and argument quoting'
 
 & (Join-Path $PSScriptRoot 'Test-Setup.ps1') -RepoRoot $repoRoot
 

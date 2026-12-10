@@ -16,6 +16,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: Check documentation
+        shell: powershell
+        run: ./tools/Check-Documentation.ps1
       - name: Build setup and tray
         shell: powershell
         run: ./Build-Setup.ps1

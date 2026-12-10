@@ -72,6 +72,25 @@ function Get-TrackedFiles {
     return ,$set
 }
 
+function New-StampedManifest {
+    param(
+        [Parameter(Mandatory = $true)][string]$TemplatePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [Parameter(Mandatory = $true)][string]$AssemblyVersion
+    )
+    [xml]$manifestXml = [IO.File]::ReadAllText($TemplatePath)
+    $identity = @($manifestXml.DocumentElement.ChildNodes | Where-Object { $_.LocalName -eq 'assemblyIdentity' })
+    if ($identity.Count -ne 1) { throw "$TemplatePath must contain exactly one assemblyIdentity element." }
+    $identity[0].SetAttribute('version', $AssemblyVersion)
+    $manifestSettings = New-Object System.Xml.XmlWriterSettings
+    $manifestSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+    $manifestSettings.Indent = $false
+    $manifestWriter = [System.Xml.XmlWriter]::Create($DestinationPath, $manifestSettings)
+    try { $manifestXml.Save($manifestWriter) }
+    finally { $manifestWriter.Dispose() }
+    return $DestinationPath
+}
+
 $compiler = Get-CompilerPath
 $buildDirectory = Join-Path $PSScriptRoot 'build'
 $outputDirectory = Join-Path $PSScriptRoot 'dist'
@@ -104,21 +123,64 @@ if (-not [string]::IsNullOrWhiteSpace($SigningCertificateThumbprint)) {
     if (-not $certificate.HasPrivateKey) { throw 'The signing certificate does not have an accessible private key.' }
 }
 
+$tracked = Get-TrackedFiles -Root $PSScriptRoot
+if ($null -eq $tracked -and -not $AllowUntrackedFiles) {
+    throw 'Build-Setup.ps1 packages only files tracked by git, but git or the repository is unavailable. Build from a git checkout, or pass -AllowUntrackedFiles to package the working-directory files after reviewing them.'
+}
+if ($null -eq $tracked) { Write-Warning 'Packaging working-directory files without git: untracked local files may be included.' }
+
+$compiledInputs = @(
+    'app\Tray.cs', 'app\WorkerClient.cs', 'installer\Setup.cs',
+    'installer\setup.manifest', 'app\tray.manifest', 'app\worker.manifest'
+)
+foreach ($name in $compiledInputs) {
+    $source = Join-Path $PSScriptRoot $name
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Build input '$name' is missing." }
+    if ($null -ne $tracked -and -not $tracked.Contains($name.Replace('\', '/'))) {
+        throw "Build input '$name' is not tracked by git. Add it to the repository before building."
+    }
+}
+
+$trayManifest = New-StampedManifest -TemplatePath (Join-Path $PSScriptRoot 'app\tray.manifest') `
+    -DestinationPath (Join-Path $buildDirectory 'tray.manifest') -AssemblyVersion $assemblyVersion
+$workerManifest = New-StampedManifest -TemplatePath (Join-Path $PSScriptRoot 'app\worker.manifest') `
+    -DestinationPath (Join-Path $buildDirectory 'worker.manifest') -AssemblyVersion $assemblyVersion
+$stampedManifest = New-StampedManifest -TemplatePath (Join-Path $PSScriptRoot 'installer\setup.manifest') `
+    -DestinationPath (Join-Path $buildDirectory 'setup.manifest') -AssemblyVersion $assemblyVersion
+
 $traySource = Join-Path $PSScriptRoot 'app\Tray.cs'
-if (-not (Test-Path -LiteralPath $traySource -PathType Leaf)) { throw 'app\Tray.cs is missing.' }
 $trayDirectory = Join-Path $payloadRoot 'app'
 [void][IO.Directory]::CreateDirectory($trayDirectory)
 $trayExecutable = Join-Path $trayDirectory 'MonitorTools.exe'
 & $compiler /nologo /target:winexe /optimize+ /platform:anycpu "/out:$trayExecutable" `
     /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Web.Extensions.dll `
+    "/win32manifest:$trayManifest" `
     $assemblyInfo $traySource (Join-Path $PSScriptRoot 'app\WorkerClient.cs')
 if ($LASTEXITCODE -ne 0) { throw "Tray compilation failed ($LASTEXITCODE)." }
 if ($null -ne $certificate) { Sign-File $trayExecutable $certificate }
 
 $workerExecutable = Join-Path $trayDirectory 'MonitorTools.Worker.exe'
-$engineSources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'engine') -Filter '*.cs' -File | ForEach-Object FullName)
+if ($null -ne $tracked) {
+    $engineSources = @(
+        $tracked |
+            Where-Object { $_.StartsWith('engine/', [StringComparison]::OrdinalIgnoreCase) -and $_.EndsWith('.cs', [StringComparison]::OrdinalIgnoreCase) } |
+            Sort-Object |
+            ForEach-Object { Join-Path $PSScriptRoot ($_.Replace('/', '\')) } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    )
+    $notTrackedEngine = @(& git -C $PSScriptRoot ls-files --others --exclude-standard -- engine)
+    if ($LASTEXITCODE -eq 0 -and $notTrackedEngine.Count -gt 0) {
+        Write-Warning ("Not compiling untracked files under engine (use 'git add' to include them): " + ($notTrackedEngine -join ', '))
+    }
+}
+else {
+    $engineSources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'engine') -Filter '*.cs' -File | Sort-Object Name | ForEach-Object FullName)
+}
+if ($engineSources.Count -eq 0) { throw 'No engine C# sources were found.' }
 & $compiler /nologo /target:exe /optimize+ /platform:anycpu "/out:$workerExecutable" `
-    /reference:System.Web.Extensions.dll /reference:System.Core.dll $assemblyInfo $engineSources
+    /reference:System.Web.Extensions.dll /reference:System.Core.dll `
+    "/win32manifest:$workerManifest" `
+    $assemblyInfo $engineSources
 if ($LASTEXITCODE -ne 0) { throw "Worker compilation failed ($LASTEXITCODE)." }
 if ($null -ne $certificate) { Sign-File $workerExecutable $certificate }
 
@@ -131,11 +193,6 @@ $names = @(
     'installer\Detect-Monitors.ps1'
 )
 $folders = @('docs', 'examples')
-$tracked = Get-TrackedFiles -Root $PSScriptRoot
-if ($null -eq $tracked -and -not $AllowUntrackedFiles) {
-    throw 'Build-Setup.ps1 packages only files tracked by git, but git or the repository is unavailable. Build from a git checkout, or pass -AllowUntrackedFiles to package the working-directory files after reviewing them.'
-}
-if ($null -eq $tracked) { Write-Warning 'Packaging working-directory files without git: untracked local files may be included.' }
 $payloadFiles = New-Object System.Collections.Generic.List[string]
 foreach ($name in $names) {
     $source = Join-Path $PSScriptRoot $name
@@ -172,20 +229,6 @@ foreach ($relative in $payloadFiles) {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination $destination -Force
 }
-
-# The checked-in manifest is a template; stamp its assembly identity with VERSION.
-$manifestTemplate = Join-Path $PSScriptRoot 'installer\setup.manifest'
-$stampedManifest = Join-Path $buildDirectory 'setup.manifest'
-[xml]$manifestXml = [IO.File]::ReadAllText($manifestTemplate)
-$identity = @($manifestXml.DocumentElement.ChildNodes | Where-Object { $_.LocalName -eq 'assemblyIdentity' })
-if ($identity.Count -ne 1) { throw 'installer\setup.manifest must contain exactly one assemblyIdentity element.' }
-$identity[0].SetAttribute('version', $assemblyVersion)
-$manifestSettings = New-Object System.Xml.XmlWriterSettings
-$manifestSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
-$manifestSettings.Indent = $false
-$manifestWriter = [System.Xml.XmlWriter]::Create($stampedManifest, $manifestSettings)
-try { $manifestXml.Save($manifestWriter) }
-finally { $manifestWriter.Dispose() }
 
 if ($null -ne $certificate) {
     foreach ($script in @(Get-ChildItem -LiteralPath $payloadRoot -Recurse -File -Filter '*.ps1')) {

@@ -61,7 +61,7 @@ public static class DdcCiNativeV3
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
     }
     public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, IntPtr lprcMonitor, IntPtr dwData);
-    [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX monitorInfo);
     [DllImport("dxva2.dll", SetLastError = true)] public static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
     [DllImport("dxva2.dll", SetLastError = true)] public static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint count, [Out] PHYSICAL_MONITOR[] monitors);
@@ -93,6 +93,7 @@ public static class DdcCiNativeV3
 if (-not ("MonitorIdentityNativeV1" -as [type])) {
 Add-Type -Language CSharp -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using System.Text;
@@ -174,13 +175,39 @@ public static class MonitorIdentityNativeV1
         return new IdentityInfo { Manufacturer = manufacturer, ProductCode = product, Model = model, Serial = serial, DevicePath = path,
             IdentityStatus = hasSerial ? "edid-serial" : "connection-fallback", StableMaterial = stable.ToLowerInvariant() };
     }
+    const int DISPLAY_DEVICE_ACTIVE = 0x1;
     public static IdentityInfo GetIdentity(string displayDevice, string description)
     {
-        DISPLAY_DEVICE device = new DISPLAY_DEVICE(); device.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
-        bool found = EnumDisplayDevices(displayDevice, 0, ref device, 1);
+        return GetIdentity(displayDevice, description, 0);
+    }
+    public static IdentityInfo GetIdentity(string displayDevice, string description, int slot)
+    {
+        List<DISPLAY_DEVICE> active = new List<DISPLAY_DEVICE>();
+        DISPLAY_DEVICE firstDevice = new DISPLAY_DEVICE();
+        bool hasFirst = false;
+        for (uint devNum = 0; ; devNum++)
+        {
+            DISPLAY_DEVICE current = new DISPLAY_DEVICE();
+            current.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevices(displayDevice, devNum, ref current, 1)) break;
+            if (devNum == 0) { firstDevice = current; hasFirst = true; }
+            if ((current.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0) active.Add(current);
+        }
+        bool found = false;
+        DISPLAY_DEVICE device = new DISPLAY_DEVICE();
+        if (active.Count > 0)
+        {
+            device = active[(slot >= 0 && slot < active.Count) ? slot : 0];
+            found = true;
+        }
+        else if (hasFirst)
+        {
+            device = firstDevice;
+            found = true;
+        }
         string path = found && !String.IsNullOrWhiteSpace(device.DeviceID) ? device.DeviceID : displayDevice;
         string hardwareId, instanceId;
-        ParseDeviceInterface(device.DeviceID, out hardwareId, out instanceId);
+        ParseDeviceInterface(found ? device.DeviceID : null, out hardwareId, out instanceId);
         byte[] edid = FindEdid(hardwareId, instanceId);
         string friendly = found && !String.IsNullOrWhiteSpace(device.DeviceString) ? device.DeviceString : description;
         return DecodeEdid(edid, path, displayDevice, friendly);
@@ -208,14 +235,18 @@ function Get-PrimaryInputName {
     return ("0x{0:X2}" -f $Code)
 }
 function Resolve-InputCode {
-    param([Parameter(Mandatory = $true)][string]$InputName)
-    if ($InputName -match '^\s*0x([0-9a-fA-F]{1,2})\s*$') { return [Convert]::ToByte($Matches[1], 16) }
-    if ($InputName -match '^\s*(\d{1,3})\s*$') {
-        $value = [int]$Matches[1]
-        if ($value -lt 0 -or $value -gt 255) { throw "Numeric input source values must be between 0 and 255." }
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$InputName)
+    if ($InputName -match '\A0[xX]([0-9a-fA-F]{1,2})\z') {
+        return [byte]::Parse($Matches[1], [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($InputName -match '\A([0-9]{1,3})\z') {
+        [int]$value = 0
+        if (-not [int]::TryParse($Matches[1], [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -or $value -lt 0 -or $value -gt 255) {
+            throw "Numeric input source values must be between 0 and 255."
+        }
         return [byte]$value
     }
-    $normalized = $InputName.Trim().ToLowerInvariant()
+    $normalized = $InputName.ToLowerInvariant()
     if (-not $script:InputAliases.ContainsKey($normalized)) {
         $valid = ($script:InputAliases.Keys | Sort-Object -Unique) -join ", "
         throw "Unknown input source '$InputName'. Use one of: $valid, a decimal value, or a hex value like 0x11."
@@ -234,7 +265,12 @@ function Get-AdvertisedInputs {
     param([string]$Capabilities)
     if ([string]::IsNullOrWhiteSpace($Capabilities)) { return @() }
     $match = [regex]::Match($Capabilities, '60\(([^)]*)\)', 'IgnoreCase'); if (-not $match.Success) { return @() }
-    return @($match.Groups[1].Value -split '\s+' | Where-Object { $_ } | ForEach-Object { Get-PrimaryInputName -Code ([Convert]::ToInt32($_, 16)) })
+    return @($match.Groups[1].Value -split '\s+' | Where-Object { $_ } | ForEach-Object {
+        [int]$code = 0
+        if ([int]::TryParse($_, [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$code)) {
+            Get-PrimaryInputName -Code $code
+        }
+    })
 }
 function Get-CapabilitiesString {
     param([IntPtr]$Handle)
@@ -260,20 +296,26 @@ function Get-PhysicalMonitorInventory {
         if ([DdcCiNativeV3]::GetNumberOfPhysicalMonitorsFromHMONITOR($hMonitor, [ref]$count) -and $count -gt 0) {
             $physical = New-Object "DdcCiNativeV3+PHYSICAL_MONITOR[]" $count
             if ([DdcCiNativeV3]::GetPhysicalMonitorsFromHMONITOR($hMonitor, $count, $physical)) {
-                foreach ($item in $physical) { [void]$handles.Add([pscustomobject]@{
-                    PhysicalMonitor = $item; DisplayDevice = if ($hasInfo) { $info.szDevice } else { $null }
-                    MonitorLeft = if ($hasInfo) { $info.rcMonitor.Left } else { 0 }; MonitorTop = if ($hasInfo) { $info.rcMonitor.Top } else { 0 }
-                    MonitorRight = if ($hasInfo) { $info.rcMonitor.Right } else { 0 }; MonitorBottom = if ($hasInfo) { $info.rcMonitor.Bottom } else { 0 }
-                }) }
+                for ($slot = 0; $slot -lt $physical.Length; $slot++) {
+                    $item = $physical[$slot]
+                    [void]$handles.Add([pscustomobject]@{
+                        PhysicalMonitor = $item; DisplayDevice = if ($hasInfo) { $info.szDevice } else { $null }; Slot = $slot
+                        MonitorLeft = if ($hasInfo) { $info.rcMonitor.Left } else { 0 }; MonitorTop = if ($hasInfo) { $info.rcMonitor.Top } else { 0 }
+                        MonitorRight = if ($hasInfo) { $info.rcMonitor.Right } else { 0 }; MonitorBottom = if ($hasInfo) { $info.rcMonitor.Bottom } else { 0 }
+                    })
+                }
             }
         }
         return $true
     }
     try {
-        [DdcCiNativeV3]::EnumDisplayMonitors([IntPtr]::Zero, [IntPtr]::Zero, $callback, [IntPtr]::Zero) | Out-Null
+        if (-not [DdcCiNativeV3]::EnumDisplayMonitors([IntPtr]::Zero, [IntPtr]::Zero, $callback, [IntPtr]::Zero)) {
+            $nativeError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw "Display enumeration failed. Win32 error: $nativeError"
+        }
         $index = 1
         $inventory = @(foreach ($monitor in $handles) {
-            $description = $monitor.PhysicalMonitor.szPhysicalMonitorDescription; $identity = [MonitorIdentityNativeV1]::GetIdentity($monitor.DisplayDevice, $description)
+            $description = $monitor.PhysicalMonitor.szPhysicalMonitorDescription; $identity = [MonitorIdentityNativeV1]::GetIdentity($monitor.DisplayDevice, $description, $monitor.Slot)
             $capabilities = if ($IncludeCapabilities) { Get-CapabilitiesString $monitor.PhysicalMonitor.hPhysicalMonitor } else { $null }
             $input = if ($IncludeCurrentInput) { Get-VcpValue $monitor.PhysicalMonitor.hPhysicalMonitor 0x60 } else { $null }
             [pscustomobject]@{
@@ -314,18 +356,21 @@ function Find-MonitorBySavedSerial {
 }
 function Resolve-MonitorTarget {
     param([object[]]$Inventory, [Parameter(Mandatory = $true)][string]$Target, [hashtable]$SavedIdentities)
-    $matches = @($Inventory | Where-Object { $_.StableId -ieq $Target })
-    if ($matches.Count -eq 0 -and $Target -match '^\d+$') { $matches = @($Inventory | Where-Object { $_.Index -eq [int]$Target }) }
-    if ($matches.Count -eq 0) { $matches = @($Inventory | Where-Object { $_.Position -ieq $Target }) }
-    if ($matches.Count -eq 0) { $matches = @(Find-MonitorBySavedSerial $Inventory $Target $SavedIdentities) }
-    if ($matches.Count -eq 0) { throw "Monitor target '$Target' was not found. Run with -List -PassThru to see active stable IDs, indexes, and positions." }
-    if ($matches.Count -gt 1 -or $matches[0].IdentityStatus -eq "ambiguous") { throw "Monitor target '$Target' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted." }
-    return $matches[0]
+    $foundMonitors = @($Inventory | Where-Object { $_.StableId -ieq $Target })
+    [int]$parsedIndex = 0
+    if ($foundMonitors.Count -eq 0 -and $Target -match '\A[0-9]+\z' -and [int]::TryParse($Target, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsedIndex)) {
+        $foundMonitors = @($Inventory | Where-Object { $_.Index -eq $parsedIndex })
+    }
+    if ($foundMonitors.Count -eq 0) { $foundMonitors = @($Inventory | Where-Object { $_.Position -ieq $Target }) }
+    if ($foundMonitors.Count -eq 0) { $foundMonitors = @(Find-MonitorBySavedSerial $Inventory $Target $SavedIdentities) }
+    if ($foundMonitors.Count -eq 0) { throw "Monitor target '$Target' was not found. Run with -List -PassThru to see active stable IDs, indexes, and positions." }
+    if ($foundMonitors.Count -gt 1 -or $foundMonitors[0].IdentityStatus -eq "ambiguous") { throw "Monitor target '$Target' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted." }
+    return $foundMonitors[0]
 }
 function ConvertTo-Percent {
     param($Value, [string]$Name)
     [int]$number = 0
-    if ($null -eq $Value -or -not [int]::TryParse([string]$Value, [ref]$number) -or $number -lt 0 -or $number -gt 100) { throw "$Name must be a whole number from 0 through 100." }
+    if ($null -eq $Value -or -not [int]::TryParse([string]$Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or $number -lt 0 -or $number -gt 100) { throw "$Name must be a whole number from 0 through 100." }
     return $number
 }
 function Read-ProfileConfiguration {
@@ -372,7 +417,7 @@ function Get-AssignmentsFromArguments {
     param([string[]]$Entries)
     return ,@(foreach ($entry in $Entries) {
         if ($entry -notmatch '^\s*(all|[\w-]+)\s*=\s*(.+?)\s*$') { throw "Invalid assignment '$entry'. Use values like 'all=hdmi1', '2=displayport1', or 'id-abcd=hdmi1'." }
-        [pscustomobject]@{ Target = $Matches[1]; Input = $Matches[2]; Brightness = $null; Volume = $null }
+        [pscustomobject]@{ Target = $Matches[1]; Input = $Matches[2].Trim(); Brightness = $null; Volume = $null }
     })
 }
 function New-MonitorPlan {
@@ -380,9 +425,16 @@ function New-MonitorPlan {
     $filterMonitor = $null
     if (-not [string]::IsNullOrWhiteSpace($FilterMonitorId)) { $filterMonitor = Resolve-MonitorTarget $Inventory $FilterMonitorId $SavedIdentities }
     $resolved = @(foreach ($assignment in $Assignments) {
-        if ($null -ne $filterMonitor -and $assignment.Target -ne "all" -and $assignment.Target -ine $FilterMonitorId -and
+        if ($null -ne $filterMonitor -and $assignment.Target -ine "all" -and $assignment.Target -ine $FilterMonitorId -and
             $assignment.Target -ine $filterMonitor.StableId -and $assignment.Target -ine [string]$filterMonitor.Index -and
-            $assignment.Target -ine $filterMonitor.Position) { continue }
+            $assignment.Target -ine $filterMonitor.Position) {
+            $serialMatches = @(Find-MonitorBySavedSerial $Inventory $assignment.Target $SavedIdentities)
+            $matchesFilter = @($serialMatches | Where-Object { $_.StableId -ieq $filterMonitor.StableId }).Count -gt 0
+            if (-not $matchesFilter) { continue }
+            if ($serialMatches.Count -gt 1) {
+                throw "Monitor target '$($assignment.Target)' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted."
+            }
+        }
         $targets = if ($assignment.Target -eq "all") { if ($null -ne $filterMonitor) { @($filterMonitor) } else { $Inventory } }
             else { @(Resolve-MonitorTarget $Inventory $assignment.Target $SavedIdentities) }
         foreach ($monitor in $targets) { [pscustomobject]@{ Monitor = $monitor; Assignment = $assignment } }
@@ -391,20 +443,51 @@ function New-MonitorPlan {
     foreach ($item in $resolved) {
         if ($item.Monitor.IdentityStatus -eq "ambiguous") { throw "Monitor target '$($item.Monitor.StableId)' is ambiguous. Reconnect or rebind the monitor before switching; no writes were attempted." }
     }
-    $plan = New-Object Collections.Generic.List[object]
+    $seenOperations = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $validated = New-Object Collections.Generic.List[object]
     foreach ($item in $resolved) {
         $monitor = $item.Monitor; $assignment = $item.Assignment
         if ($null -ne $assignment.Input -and -not [string]::IsNullOrWhiteSpace([string]$assignment.Input)) {
             $code = Resolve-InputCode ([string]$assignment.Input)
-            $plan.Add([pscustomobject]@{ Monitor = $monitor; Feature = "input"; VcpCode = [byte]0x60; RawValue = [uint32]$code; Requested = Get-PrimaryInputName ([int]$code); RequestedCode = "0x{0:X2}" -f [int]$code })
+            if (-not $seenOperations.Add("$($monitor.StableId):96")) {
+                throw "Monitor target '$($monitor.StableId)' is assigned more than once for input; no writes were attempted."
+            }
+            $validated.Add([pscustomobject]@{
+                Monitor = $monitor; Feature = "input"; VcpCode = [byte]0x60; RawValue = [uint32]$code
+                Requested = Get-PrimaryInputName ([int]$code); RequestedCode = "0x{0:X2}" -f [int]$code
+                NeedsRange = $false; Percent = 0
+            })
         }
         foreach ($scene in @(@{ Name = "brightness"; Code = [byte]0x10; Value = $assignment.Brightness }, @{ Name = "volume"; Code = [byte]0x62; Value = $assignment.Volume })) {
             if ($null -ne $scene.Value) {
-                $percent = ConvertTo-Percent $scene.Value $scene.Name; $range = Get-VcpValue $monitor.Handle $scene.Code
-                if ($null -eq $range -or $range.Maximum -le 0) { throw "Monitor '$($monitor.StableId)' does not report a usable $($scene.Name) range; no writes were attempted." }
-                $raw = [uint32][Math]::Round(([double]$range.Maximum * $percent) / 100.0)
-                $plan.Add([pscustomobject]@{ Monitor = $monitor; Feature = $scene.Name; VcpCode = $scene.Code; RawValue = $raw; Requested = "$percent%"; RequestedCode = "$raw/$($range.Maximum)" })
+                $percent = ConvertTo-Percent $scene.Value $scene.Name
+                if (-not $seenOperations.Add("$($monitor.StableId):$([int]$scene.Code)")) {
+                    throw "Monitor target '$($monitor.StableId)' is assigned more than once for $($scene.Name); no writes were attempted."
+                }
+                $validated.Add([pscustomobject]@{
+                    Monitor = $monitor; Feature = $scene.Name; VcpCode = $scene.Code; RawValue = [uint32]0
+                    Requested = "$percent%"; RequestedCode = $null
+                    NeedsRange = $true; Percent = $percent
+                })
             }
+        }
+    }
+    $plan = New-Object Collections.Generic.List[object]
+    foreach ($entry in $validated) {
+        if ($entry.NeedsRange) {
+            $range = Get-VcpValue $entry.Monitor.Handle $entry.VcpCode
+            if ($null -eq $range -or $range.Maximum -le 0) { throw "Monitor '$($entry.Monitor.StableId)' does not report a usable $($entry.Feature) range; no writes were attempted." }
+            $raw = [uint32][Math]::Round(([double]$range.Maximum * $entry.Percent) / 100.0)
+            $plan.Add([pscustomobject]@{
+                Monitor = $entry.Monitor; Feature = $entry.Feature; VcpCode = $entry.VcpCode; RawValue = $raw
+                Requested = $entry.Requested; RequestedCode = "$raw/$($range.Maximum)"
+            })
+        }
+        else {
+            $plan.Add([pscustomobject]@{
+                Monitor = $entry.Monitor; Feature = $entry.Feature; VcpCode = $entry.VcpCode; RawValue = $entry.RawValue
+                Requested = $entry.Requested; RequestedCode = $entry.RequestedCode
+            })
         }
     }
     return ,($plan.ToArray())
@@ -478,7 +561,9 @@ try {
             if ($PassThru) { $operationResults } else { $operationResults | Format-Table Index, Position, StableId, IdentityStatus, Model, CurrentInputName -AutoSize }
         }
         "SetAll" {
-            $assignments = @([pscustomobject]@{ Target = "all"; Input = $SetAll; Brightness = $null; Volume = $null }); $plan = New-MonitorPlan $inventory $assignments
+            $trimmedSetAll = if ($null -eq $SetAll) { "" } else { $SetAll.Trim() }
+            $assignments = @([pscustomobject]@{ Target = "all"; Input = $trimmedSetAll; Brightness = $null; Volume = $null }); $plan = New-MonitorPlan $inventory $assignments
+            if ($plan.Count -eq 0) { $null = Resolve-InputCode $trimmedSetAll }
             $batch = Invoke-MonitorPlan $plan $operationId; $operationResults = @($batch.Results); foreach ($message in $batch.Errors) { $operationErrors.Add($message) }; Write-ResultOutput $operationResults
         }
         "SetMonitor" {
@@ -491,7 +576,8 @@ try {
             $operationResults = @($batch.Results); foreach ($message in $batch.Errors) { $operationErrors.Add($message) }; Write-ResultOutput $operationResults
         }
         "Test" {
-            $monitor = Resolve-MonitorTarget $inventory $TestMonitor; $testPlan = New-SingleInputPlan $monitor $TestInput; $returnPlan = New-SingleInputPlan $monitor $ReturnInput
+            $monitor = Resolve-MonitorTarget $inventory $TestMonitor
+            $testPlan = New-SingleInputPlan $monitor ($TestInput.Trim()); $returnPlan = New-SingleInputPlan $monitor ($ReturnInput.Trim())
             try {
                 $batch = Invoke-MonitorPlan $testPlan $operationId "Test"; $operationResults += @($batch.Results); foreach ($message in $batch.Errors) { $operationErrors.Add($message) }
                 if (-not $WhatIfPreference -and @($batch.Results | Where-Object ApiAccepted).Count -gt 0) { Start-Sleep -Seconds $ReturnAfterSeconds }

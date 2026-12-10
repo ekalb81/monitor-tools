@@ -34,8 +34,10 @@ public static class MockDdcCiForTests
     public static uint VolumeMaximum;
     public static int CapabilityRequests;
     public static uint CapabilityLengthOverride;
+    public static bool FailEnumDisplayMonitors;
     public static readonly List<int> Acquired = new List<int>();
     public static readonly List<int> Released = new List<int>();
+    public static readonly List<string> VcpReads = new List<string>();
     public static readonly List<string> Writes = new List<string>();
     public static readonly List<int> Saves = new List<int>();
 
@@ -51,14 +53,21 @@ public static class MockDdcCiForTests
         VolumeMaximum = 100;
         CapabilityRequests = 0;
         CapabilityLengthOverride = 0;
+        FailEnumDisplayMonitors = false;
         Acquired.Clear();
         Released.Clear();
+        VcpReads.Clear();
         Writes.Clear();
         Saves.Clear();
     }
 
     public static bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumProc callback, IntPtr data)
     {
+        if (FailEnumDisplayMonitors)
+        {
+            LastError = 5;
+            return false;
+        }
         for (int i = 1; i <= MonitorCount; i++)
             if (!callback((IntPtr)i, dc, clip, data)) return false;
         return true;
@@ -106,6 +115,7 @@ public static class MockDdcCiForTests
 
     public static bool GetVCPFeatureAndVCPFeatureReply(IntPtr monitor, byte code, out uint type, out uint current, out uint maximum)
     {
+        VcpReads.Add(monitor + ":" + code);
         type = 0;
         current = 15;
         maximum = code == 0x10 ? BrightnessMaximum : (code == 0x62 ? VolumeMaximum : 255);
@@ -167,5 +177,10 @@ public static class MockMonitorIdentityForTests
             IdentityStatus = "edid-serial",
             StableMaterial = "tst|0001|serial-" + suffix
         };
+    }
+
+    public static IdentityInfo GetIdentity(string displayDevice, string description, int slot)
+    {
+        return GetIdentity(displayDevice, description);
     }
 }

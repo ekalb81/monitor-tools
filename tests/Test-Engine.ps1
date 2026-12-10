@@ -87,6 +87,17 @@ try {
     Assert-Equal $bounded[0].Capabilities $null 'Unreasonable capability allocation is rejected'
     Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Capability bounds never write'
     Assert-Released
+
+    [MockDdcCiForTests]::Reset(1)
+    [MockDdcCiForTests]::Capabilities = 'vcp(60(0F GG 11 ZZ))'
+    $malformedCaps = @(& $engine -List -PassThru -IncludeCapabilities -ConfigPath (Join-Path $repoRoot 'monitor-profiles.json'))
+    Assert-Equal ($malformedCaps[0].AdvertisedInputs -join ',') 'displayport1,hdmi1' 'Malformed capability tokens are ignored'
+    Assert-Released
+
+    [MockDdcCiForTests]::Reset(1)
+    [MockDdcCiForTests]::FailEnumDisplayMonitors = $true
+    Assert-Throws { & $engine -List -PassThru -ConfigPath (Join-Path $repoRoot 'monitor-profiles.json') } '*Display enumeration failed. Win32 error:*'
+    Assert-Released
     Write-Output 'PASS: lightweight inventory and deterministic stable identities'
 
     [MockDdcCiForTests]::Reset(2)
@@ -149,6 +160,35 @@ try {
     Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '2:96:17' 'A selected retry by the saved ID uses the serial fallback'
     Assert-Released
 
+    $serialFilterConfig = Join-Path $testRoot 'serial-filter-live-id.json'
+    Save-MonitorToolsConfig -Config ([ordered]@{
+        schemaVersion = 2
+        profiles = [ordered]@{
+            desk = [ordered]@{
+                'id-00000000000000000000' = 'displayport1'
+                $staleId = 'hdmi1'
+            }
+            mixed = [ordered]@{
+                $ids[0] = 'displayport1'
+                $staleId = 'hdmi1'
+            }
+        }
+        monitors = [ordered]@{
+            $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Mock Model 2'; identityStatus = 'edid-serial' }
+        }
+    }) -Path $serialFilterConfig
+    [MockDdcCiForTests]::Reset(2)
+    $liveFiltered = @(& $engine -Profile desk -MonitorId $ids[1] -ConfigPath $serialFilterConfig -PassThru)
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '2:96:17' 'Filtering by live stable ID resolves saved-serial binding while skipping missing targets'
+    Assert-Equal $liveFiltered[0].StableId $ids[1] 'Live stable ID filter returns live target'
+    Assert-Released
+
+    [MockDdcCiForTests]::Reset(2)
+    $unrelatedSkipped = @(& $engine -Profile mixed -MonitorId $ids[0] -ConfigPath $serialFilterConfig -PassThru)
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '1:96:15' 'Filtering by one live ID skips a saved-serial entry bound to another monitor'
+    Assert-Equal $unrelatedSkipped[0].StableId $ids[0] 'Live filter keeps only matching monitor'
+    Assert-Released
+
     $refusals = [ordered]@{
         'serial-model-mismatch' = @{ $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Other Model'; identityStatus = 'edid-serial' } }
         'serial-connection-fallback' = @{ $staleId = [ordered]@{ serial = 'SERIAL-2'; model = 'Mock Model 2'; identityStatus = 'connection-fallback' } }
@@ -173,7 +213,149 @@ try {
     Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'A serial shared by two live monitors fails closed'
     Assert-Released
     [MockMonitorIdentityForTests]::DuplicateIdentity = $false
+
+    # Also verify New-MonitorPlan fails closed when filterMonitor is unique but saved serial matches two distinct live IDs,
+    # and verify Resolve-InputCode rejects empty string consistently.
+    $helperStart = $source.IndexOf('$script:InputAliases = @{')
+    $helperEnd = $source.IndexOf('$operationId = [Guid]::NewGuid()')
+    $planHelperScript = $source.Substring($helperStart, $helperEnd - $helperStart)
+    $planChildPath = Join-Path $testRoot 'plan-ambiguity-child.ps1'
+    $planChild = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -Path '__MOCK__'
+__PLAN_HELPERS__
+$inv = @(
+    [pscustomobject]@{ Index = 1; Position = 'left'; StableId = 'id-aaaaaaaaaaaaaaaaaaaa'; IdentityStatus = 'edid-serial'; Serial = 'SHARED-SER'; Model = 'Model X'; Handle = [IntPtr]1 }
+    [pscustomobject]@{ Index = 2; Position = 'right'; StableId = 'id-bbbbbbbbbbbbbbbbbbbb'; IdentityStatus = 'edid-serial'; Serial = 'SHARED-SER'; Model = 'Model X'; Handle = [IntPtr]2 }
+)
+$saved = @{ 'id-cccccccccccccccccccc' = [pscustomobject]@{ Serial = 'SHARED-SER'; Model = 'Model X'; IdentityStatus = 'edid-serial' } }
+$assignments = @([pscustomobject]@{ Target = 'id-cccccccccccccccccccc'; Input = 'hdmi1'; Brightness = $null; Volume = $null })
+try {
+    $null = New-MonitorPlan -Inventory $inv -Assignments $assignments -FilterMonitorId 'id-aaaaaaaaaaaaaaaaaaaa' -SavedIdentities $saved
+    exit 2
+}
+catch {
+    if ($_.Exception.Message -notlike '*is ambiguous*') { Write-Error $_; exit 3 }
+}
+try {
+    $null = Resolve-InputCode -InputName ''
+    exit 4
+}
+catch {
+    if ($_.Exception.Message -notlike '*Unknown input source*') { Write-Error $_; exit 5 }
+}
+foreach ($bad in @('+15', '0015', ' 15 ', ' hdmi1 ', "hdmi1`n", '0x100', '256')) {
+    try {
+        $null = Resolve-InputCode -InputName $bad
+        Write-Error "Resolve-InputCode unexpectedly accepted '$bad'"
+        exit 6
+    }
+    catch { }
+}
+foreach ($badPct in @('+50', '-1', '1.5', ' 50 ', "50`n", '101')) {
+    try {
+        $null = ConvertTo-Percent -Value $badPct -Name 'brightness'
+        Write-Error "ConvertTo-Percent unexpectedly accepted '$badPct'"
+        exit 7
+    }
+    catch { }
+}
+$m10Inv = @(
+    [pscustomobject]@{ Index = 1; Position = 'left'; StableId = 'id-aaaaaaaaaaaaaaaaaaaa'; IdentityStatus = 'edid-serial'; Serial = 'SER-1'; Model = 'M1'; Handle = [IntPtr]1 }
+    [pscustomobject]@{ Index = 2; Position = 'right'; StableId = 'id-bbbbbbbbbbbbbbbbbbbb'; IdentityStatus = 'edid-serial'; Serial = 'SER-2'; Model = 'M2'; Handle = [IntPtr]2 }
+)
+$m10Assignments = @(
+    [pscustomobject]@{ Target = 'id-aaaaaaaaaaaaaaaaaaaa'; Input = $null; Brightness = 50; Volume = $null }
+    [pscustomobject]@{ Target = 'id-bbbbbbbbbbbbbbbbbbbb'; Input = 'not_an_input'; Brightness = $null; Volume = $null }
+)
+[MockDdcCiForTests]::Reset(2)
+try {
+    $null = New-MonitorPlan -Inventory $m10Inv -Assignments $m10Assignments
+    exit 8
+}
+catch {
+    if ($_.Exception.Message -notlike '*Unknown input source*') { Write-Error $_; exit 9 }
+}
+if ([MockDdcCiForTests]::VcpReads.Count -ne 0) { exit 10 }
+Write-Output 'H2_AMBIGUITY_OK'
+'@
+    [IO.File]::WriteAllText($planChildPath, $planChild.Replace('__MOCK__', (Join-Path $PSScriptRoot 'MockDdcCi.cs')).Replace('__PLAN_HELPERS__', $planHelperScript))
+    $planOutput = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $planChildPath 2>&1 | Out-String)
+    Assert-Equal $LASTEXITCODE 0 'Plan ambiguity child exit code'
+    Assert-True ($planOutput -match 'H2_AMBIGUITY_OK') 'Filtered saved-serial ambiguity fails closed'
     Write-Output 'PASS: saved serials resolve changed stable IDs and fail closed otherwise'
+
+    # M10: duplicate (StableId, VcpCode) rejection before any VCP read or write; distinct VCP codes stay valid.
+    $m10Config = Join-Path $testRoot 'm10-duplicates.json'
+    [IO.File]::WriteAllText($m10Config, ([ordered]@{
+        schemaVersion = 2
+        profiles = [ordered]@{
+            dup_input = [ordered]@{ 'all' = 'hdmi1'; $ids[0] = 'displayport1' }
+            dup_brightness = [ordered]@{ 'all' = [ordered]@{ input = 'hdmi1'; brightness = 50 }; $ids[0] = [ordered]@{ brightness = 75 } }
+            invalid_after_scene = [ordered]@{ $ids[0] = [ordered]@{ brightness = 50 }; $ids[1] = '0015' }
+            distinct_features = [ordered]@{ $ids[0] = 'hdmi1'; '1' = [ordered]@{ brightness = 50 } }
+        }
+    } | ConvertTo-Json -Depth 10))
+    [MockDdcCiForTests]::Reset(2)
+    Assert-Throws { & $engine -Profile dup_input -ConfigPath $m10Config -PassThru } '*assigned more than once for input*'
+    Assert-Equal ([MockDdcCiForTests]::VcpReads.Count) 0 'Duplicate input target performs zero VCP reads'
+    Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Duplicate input target performs zero writes'
+    Assert-Released
+
+    [MockDdcCiForTests]::Reset(2)
+    Assert-Throws { & $engine -Profile dup_brightness -ConfigPath $m10Config -PassThru } '*assigned more than once for brightness*'
+    Assert-Equal ([MockDdcCiForTests]::VcpReads.Count) 0 'Duplicate brightness target performs zero VCP reads'
+    Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Duplicate brightness target performs zero writes'
+    Assert-Released
+
+    [MockDdcCiForTests]::Reset(2)
+    Assert-Throws { & $engine -Profile invalid_after_scene -ConfigPath $m10Config -PassThru } '*Unknown input source*'
+    Assert-Equal ([MockDdcCiForTests]::VcpReads.Count) 0 'Invalid second assignment prevents VCP range reads on earlier scenes'
+    Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Invalid second assignment prevents writes'
+    Assert-Released
+
+    [MockDdcCiForTests]::Reset(2)
+    $distinctResult = @(& $engine -Profile distinct_features -ConfigPath $m10Config -PassThru)
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '1:96:17,1:16:100' 'Distinct VCP features on same monitor succeed'
+    Assert-Equal ([MockDdcCiForTests]::VcpReads.Count) 1 'Distinct VCP features read brightness range once'
+    Assert-Equal $distinctResult.Count 2 'Distinct VCP features result count'
+    Assert-Released
+
+    # M12 & L3: strict input/percent parsing in profiles vs trimmed CLI args, and non-overflowing 10+ digit targets.
+    foreach ($badInput in @('+15', '0015', ' 15 ', ' hdmi1 ', "hdmi1`n", '0x100', '256')) {
+        $badInputConfig = Join-Path $testRoot 'bad-input.json'
+        [IO.File]::WriteAllText($badInputConfig, ([ordered]@{ schemaVersion = 2; profiles = [ordered]@{ bad = [ordered]@{ $ids[0] = $badInput } } } | ConvertTo-Json -Depth 10))
+        [MockDdcCiForTests]::Reset(1)
+        Assert-Throws { & $engine -Profile bad -ConfigPath $badInputConfig -PassThru } '*input source*'
+        Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 "Invalid profile input '$badInput' performs zero writes"
+        Assert-Released
+    }
+    foreach ($badPercent in @('+50', '-1', '1.5', ' 50 ', '101')) {
+        $badPctConfig = Join-Path $testRoot 'bad-percent.json'
+        [IO.File]::WriteAllText($badPctConfig, ([ordered]@{ schemaVersion = 2; profiles = [ordered]@{ bad = [ordered]@{ $ids[0] = [ordered]@{ brightness = $badPercent } } } } | ConvertTo-Json -Depth 10))
+        [MockDdcCiForTests]::Reset(1)
+        Assert-Throws { & $engine -Profile bad -ConfigPath $badPctConfig -PassThru } '*0*100*'
+        Assert-Equal ([MockDdcCiForTests]::VcpReads.Count) 0 "Invalid brightness '$badPercent' performs zero VCP reads"
+        Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 "Invalid brightness '$badPercent' performs zero writes"
+        Assert-Released
+    }
+    [MockDdcCiForTests]::Reset(1)
+    & $engine -SetAll ' hdmi1 ' -ConfigPath $sceneConfig -PassThru | Out-Null
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '1:96:17' 'Direct -SetAll trims surrounding whitespace'
+    Assert-Released
+    [MockDdcCiForTests]::Reset(1)
+    & $engine -SetMonitor '1= displayport1 ' -ConfigPath $sceneConfig -PassThru | Out-Null
+    Assert-Equal ([MockDdcCiForTests]::Writes -join ',') '1:96:15' 'Direct -SetMonitor trims surrounding whitespace'
+    Assert-Released
+    [MockDdcCiForTests]::Reset(1)
+    Assert-Throws { & $engine -SetAll '   ' -ConfigPath $sceneConfig -PassThru } '*Unknown input source*'
+    Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Whitespace-only -SetAll fails closed'
+    Assert-Released
+    [MockDdcCiForTests]::Reset(1)
+    Assert-Throws { & $engine -SetMonitor '99999999999=hdmi1' -ConfigPath $sceneConfig -PassThru } '*was not found*'
+    Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Oversized numeric monitor target reports not found instead of overflow'
+    Assert-Released
+    Write-Output 'PASS: strict input validation, duplicate rejection, and target bounds'
 
     function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) }
     foreach ($count in @(2, 3)) {
@@ -344,6 +526,8 @@ $edid[72] = 0; $edid[73] = 0; $edid[74] = 0; $edid[75] = 0xFF; $edid[76] = 0
 [Text.Encoding]::ASCII.GetBytes('SN123        ').CopyTo($edid, 77)
 $identity = [MonitorIdentityNativeV1]::DecodeEdid($edid, 'device-path', 'display', 'fallback')
 if ($identity.Manufacturer -ne 'SAM' -or $identity.ProductCode -ne '1234' -or $identity.Model -ne 'G60SD' -or $identity.Serial -ne 'SN123') { exit 12 }
+$slotIdentity = [MonitorIdentityNativeV1]::GetIdentity('NONEXISTENT_DISPLAY', 'fallback', 1)
+if ($slotIdentity.DevicePath -ne 'NONEXISTENT_DISPLAY' -or $slotIdentity.Model -ne 'fallback') { exit 13 }
 Write-Output 'IDENTITY_OK'
 '@
     [IO.File]::WriteAllText($identityChildPath, $identityChild.Replace('__SWITCH__', $switchPath))

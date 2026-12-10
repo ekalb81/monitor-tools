@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -42,6 +43,7 @@ internal sealed class WorkerClient : IDisposable
         internal Dictionary<string, object> Request;
         internal int Timeout;
         internal TaskCompletionSource<string> Completion;
+        internal string ListKey;
     }
 
     private readonly string root;
@@ -50,11 +52,11 @@ internal sealed class WorkerClient : IDisposable
     private readonly object gate = new object();
     private readonly Queue<WorkItem> priority = new Queue<WorkItem>();
     private readonly Queue<WorkItem> normal = new Queue<WorkItem>();
+    private readonly Dictionary<string, WorkItem> pendingLists = new Dictionary<string, WorkItem>(StringComparer.Ordinal);
     // Receives the standard-error text of a worker that was found exited while idle and replaced.
     internal Action<string> IdleExitObserved;
     private IWorkerConnection connection;
     private WorkItem current;
-    private WorkItem pendingList;
     private bool pumping;
     private bool disposed;
     private int connectionGeneration;
@@ -80,7 +82,10 @@ internal sealed class WorkerClient : IDisposable
         {
             if (disposed) throw new ObjectDisposedException("WorkerClient");
             string action = GetString(copy, "action");
-            if (String.Equals(action, "list", StringComparison.OrdinalIgnoreCase) && pendingList != null) return pendingList.Completion.Task;
+            bool isList = String.Equals(action, "list", StringComparison.OrdinalIgnoreCase);
+            string listKey = isList ? GetListKey(copy) : null;
+            WorkItem existing;
+            if (listKey != null && pendingLists.TryGetValue(listKey, out existing)) return existing.Completion.Task;
             if (priority.Count + normal.Count >= MaximumQueuedRequests)
             {
                 completion.SetException(new InvalidOperationException("Too many Monitor Tools operations are queued."));
@@ -90,7 +95,11 @@ internal sealed class WorkerClient : IDisposable
             else
             {
                 normal.Enqueue(item);
-                if (String.Equals(action, "list", StringComparison.OrdinalIgnoreCase)) pendingList = item;
+                if (listKey != null)
+                {
+                    item.ListKey = listKey;
+                    pendingLists[listKey] = item;
+                }
             }
             if (!pumping)
             {
@@ -113,7 +122,9 @@ internal sealed class WorkerClient : IDisposable
                 else if (normal.Count > 0)
                 {
                     item = normal.Dequeue();
-                    if (Object.ReferenceEquals(pendingList, item)) pendingList = null;
+                    WorkItem existing;
+                    if (item.ListKey != null && pendingLists.TryGetValue(item.ListKey, out existing) && Object.ReferenceEquals(existing, item))
+                        pendingLists.Remove(item.ListKey);
                 }
                 else { pumping = false; return; }
                 current = item;
@@ -270,9 +281,35 @@ internal sealed class WorkerClient : IDisposable
         {
             while (priority.Count > 0) canceled.Add(priority.Dequeue());
             while (normal.Count > 0) canceled.Add(normal.Dequeue());
-            pendingList = null;
+            pendingLists.Clear();
         }
         foreach (WorkItem item in canceled) item.Completion.TrySetException(new InvalidOperationException(message));
+    }
+
+    private static string GetListKey(Dictionary<string, object> request)
+    {
+        bool includeCapabilities;
+        bool includeCurrentInput;
+        if (!TryGetBooleanFlag(request, "includeCapabilities", out includeCapabilities) ||
+            !TryGetBooleanFlag(request, "includeCurrentInput", out includeCurrentInput))
+            return null;
+        return includeCapabilities + ":" + includeCurrentInput;
+    }
+
+    private static bool TryGetBooleanFlag(Dictionary<string, object> values, string name, out bool flag)
+    {
+        object value;
+        if (!values.TryGetValue(name, out value) || value == null)
+        {
+            flag = false;
+            return true;
+        }
+        if (value is bool)
+        {
+            flag = (bool)value;
+            return true;
+        }
+        return Boolean.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out flag);
     }
 
     private static string GetString(Dictionary<string, object> value, string name)
@@ -303,7 +340,7 @@ internal sealed class WorkerClient : IDisposable
             active = current;
             while (priority.Count > 0) canceled.Add(priority.Dequeue());
             while (normal.Count > 0) canceled.Add(normal.Dequeue());
-            pendingList = null;
+            pendingLists.Clear();
         }
         ObjectDisposedException error = new ObjectDisposedException("WorkerClient");
         if (active != null) active.Completion.TrySetException(error);
@@ -325,10 +362,11 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
 {
     private readonly Process process;
     private readonly StreamWriter input;
-    private readonly StreamReader output;
+    private readonly TextReader output;
     private string outputCarry = "";
     private readonly object errorGate = new object();
     private readonly StringBuilder errors = new StringBuilder();
+    private readonly ManualResetEventSlim errorClosed;
 
     internal ProcessWorkerConnection(string root)
     {
@@ -352,6 +390,7 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
         start.StandardOutputEncoding = new UTF8Encoding(false);
         start.StandardErrorEncoding = new UTF8Encoding(false);
         start.WorkingDirectory = root;
+        errorClosed = new ManualResetEventSlim(false);
         process = Process.Start(start);
         input = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false));
         input.AutoFlush = true;
@@ -360,7 +399,14 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
         process.BeginErrorReadLine();
     }
 
-    public Task WriteLineAsync(string line) { return input.WriteLineAsync(line); }
+    internal ProcessWorkerConnection(TextReader outputReader, string errorText)
+    {
+        if (outputReader == null) throw new ArgumentNullException("outputReader");
+        output = outputReader;
+        if (!String.IsNullOrEmpty(errorText)) errors.Append(errorText);
+    }
+
+    public Task WriteLineAsync(string line) { return input == null ? Task.FromResult(0) : input.WriteLineAsync(line); }
     public async Task<string> ReadLineAsync(int maximumBytes)
     {
         StringBuilder line = new StringBuilder();
@@ -373,7 +419,7 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
             else
             {
                 int count = await output.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
-                if (count == 0) return line.Length == 0 ? null : line.ToString();
+                if (count == 0) return null;
                 value = new string(buffer, 0, count);
             }
             int newline = value.IndexOf('\n');
@@ -384,6 +430,7 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
             line.Append(part);
             if (newline >= 0)
             {
+                if (newline == 0 && line.Length > 0 && line[line.Length - 1] == '\r') line.Length--;
                 outputCarry = value.Substring(newline + 1);
                 return line.ToString();
             }
@@ -392,20 +439,44 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
 
     private void ErrorReceived(object sender, DataReceivedEventArgs e)
     {
-        if (e.Data == null) return;
+        if (e.Data == null)
+        {
+            if (errorClosed != null)
+            {
+                try { errorClosed.Set(); }
+                catch (ObjectDisposedException) { }
+            }
+            return;
+        }
         lock (errorGate)
         {
             if (errors.Length < 8192) errors.AppendLine(e.Data);
         }
     }
 
-    public string ErrorText { get { lock (errorGate) { return errors.ToString(); } } }
+    public string ErrorText
+    {
+        get
+        {
+            if (process != null && errorClosed != null)
+            {
+                bool exited = false;
+                try { exited = process.HasExited; } catch { }
+                if (exited)
+                {
+                    try { errorClosed.Wait(250); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+            lock (errorGate) { return errors.ToString(); }
+        }
+    }
 
-    public bool HasExited { get { return process.HasExited; } }
+    public bool HasExited { get { return process == null || process.HasExited; } }
 
     public void Kill()
     {
-        if (!process.HasExited)
+        if (process != null && !process.HasExited)
         {
             process.Kill();
             process.WaitForExit(2000);
@@ -414,8 +485,13 @@ internal sealed class ProcessWorkerConnection : IWorkerConnection
 
     public void Dispose()
     {
-        try { input.Close(); } catch { }
-        try { if (!process.HasExited) process.WaitForExit(1000); } catch { }
-        process.Dispose();
+        try { if (input != null) input.Close(); } catch { }
+        if (process != null)
+        {
+            try { if (!process.HasExited) process.WaitForExit(1000); } catch { }
+            try { process.CancelErrorRead(); } catch { }
+            process.Dispose();
+        }
+        if (errorClosed != null) errorClosed.Dispose();
     }
 }

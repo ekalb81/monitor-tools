@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -13,12 +14,15 @@ internal static class WorkerClientTests
         try
         {
             TestPriorityAndCoalescing();
+            TestDistinctListFlagCoalescing();
             TestTimeoutDoesNotReplay();
             TestCrashCancelsQueuedRequests();
             TestWorkerFailurePreservesPayload();
             TestWorkerStartUsesRequestTimeout();
             TestOversizedRequestRejectedBeforeStart();
             TestDeadIdleWorkerIsReplaced();
+            TestSplitCrlfAcrossReadBoundary();
+            TestTruncatedMidLineEofPreservesErrorText();
             bool utf8Console = args.Length == 3 && args[2] == "--utf8-console";
             if ((args.Length == 2 || utf8Console) && args[0] == "--transport") TestProductionTransport(args[1], utf8Console);
             Console.WriteLine("PASS: persistent worker priority, scan coalescing, timeout, crash recovery, idle-exit replacement, and no replay" +
@@ -46,6 +50,14 @@ internal static class WorkerClientTests
             Assert(payload.Contains("påss-✓"), "Production transport must preserve UTF-8 request and response data.");
             ExpectFailure<System.IO.InvalidDataException>(client.InvokeAsync(Request("oversized"), 5000),
                 "Production transport must reject an oversized response while reading it.");
+            string splitPayload = client.InvokeAsync(Request("split-crlf"), 3000).GetAwaiter().GetResult();
+            Assert(splitPayload.Length > 4000, "Production transport must receive responses split across a 4096-char CRLF boundary.");
+            InvalidOperationException eofError = ExpectFailure<InvalidOperationException>(client.InvokeAsync(Request("eof"), 3000),
+                "Production transport must fail with InvalidOperationException on truncated mid-line EOF.");
+            Assert(eofError.Message.Contains("closed unexpectedly") && eofError.Message.Contains("stub stderr crash detail"),
+                "Truncated mid-line EOF over production transport must report unexpected close and preserve stderr ErrorText. Actual: " + eofError.Message);
+            string recovered = client.InvokeAsync(Request("ping"), 3000).GetAwaiter().GetResult();
+            Assert(recovered.Contains("påss-✓"), "Production transport must recover with a fresh worker after truncated EOF.");
         }
     }
 
@@ -71,6 +83,65 @@ internal static class WorkerClientTests
             connection.Complete(2, true, "scan", null);
             Task.WaitAll(first, scanOne, scanTwo, profile);
             Assert(connection.WriteCount == 3, "Two queued scans must produce one worker request.");
+        }
+    }
+
+    private static void TestDistinctListFlagCoalescing()
+    {
+        FakeConnection connection = new FakeConnection();
+        FakeConnection restarted = new FakeConnection();
+        FakeFactory factory = new FakeFactory(connection, restarted);
+        using (WorkerClient client = new WorkerClient("C:\\monitor-tools-test", factory))
+        {
+            Task<string> active = client.InvokeAsync(Request("diagnostics"), 3000);
+            connection.WaitForWrites(1);
+
+            Task<string> defaultOne = client.InvokeAsync(Request("list"), 3000);
+            Task<string> defaultTwo = client.InvokeAsync(ListRequest(false, false), 3000);
+            Task<string> capsOne = client.InvokeAsync(ListRequest(true, false), 3000);
+            Task<string> capsTwo = client.InvokeAsync(ListRequest(true, false), 3000);
+            Task<string> inputOne = client.InvokeAsync(ListRequest(false, true), 3000);
+            Task<string> bothOne = client.InvokeAsync(ListRequest(true, true), 3000);
+            Task<string> bothTwo = client.InvokeAsync(ListRequest(true, true), 3000);
+
+            Assert(Object.ReferenceEquals(defaultOne, defaultTwo), "Default list and explicit false/false list must coalesce.");
+            Assert(Object.ReferenceEquals(capsOne, capsTwo), "Matching includeCapabilities list requests must coalesce.");
+            Assert(Object.ReferenceEquals(bothOne, bothTwo), "Matching includeCapabilities+includeCurrentInput list requests must coalesce.");
+            Assert(!Object.ReferenceEquals(defaultOne, capsOne), "Default list and includeCapabilities=true must not coalesce.");
+            Assert(!Object.ReferenceEquals(defaultOne, inputOne), "Default list and includeCurrentInput=true must not coalesce.");
+            Assert(!Object.ReferenceEquals(capsOne, inputOne), "includeCapabilities=true and includeCurrentInput=true must not coalesce.");
+            Assert(!Object.ReferenceEquals(capsOne, bothOne), "includeCapabilities=true and both=true must not coalesce.");
+
+            connection.Complete(0, true, "diag", null);
+            connection.WaitForWrites(2);
+            connection.Complete(1, true, "default-scan", null);
+            connection.WaitForWrites(3);
+            connection.Complete(2, true, "caps-scan", null);
+            connection.WaitForWrites(4);
+            connection.Complete(3, true, "input-scan", null);
+            connection.WaitForWrites(5);
+            connection.Complete(4, true, "both-scan", null);
+            Assert(connection.WriteCount == 5, "Distinct list flag combinations must each dispatch once.");
+            Task.WaitAll(active, defaultOne, defaultTwo, capsOne, capsTwo, inputOne, bothOne, bothTwo);
+
+            Assert(defaultOne.Result == "default-scan" && defaultTwo.Result == "default-scan", "Coalesced default scans must share result.");
+            Assert(capsOne.Result == "caps-scan" && capsTwo.Result == "caps-scan", "Coalesced caps scans must share result.");
+            Assert(inputOne.Result == "input-scan", "Input scan must keep its own result.");
+            Assert(bothOne.Result == "both-scan" && bothTwo.Result == "both-scan", "Coalesced both scans must share result.");
+
+            // FailQueued must clear pending list entries so subsequent requests start fresh.
+            Task<string> crashing = client.InvokeAsync(Request("diagnostics"), 3000);
+            connection.WaitForWrites(6);
+            Task<string> queuedCaps = client.InvokeAsync(ListRequest(true, false), 3000);
+            connection.CompleteEof(5);
+            ExpectFailure<InvalidOperationException>(crashing, "Active request must fail on worker EOF.");
+            ExpectFailure<InvalidOperationException>(queuedCaps, "Queued list request must fail when worker crashes.");
+
+            Task<string> freshCaps = client.InvokeAsync(ListRequest(true, false), 3000);
+            Assert(!Object.ReferenceEquals(queuedCaps, freshCaps), "FailQueued must clear pending list coalescing slots.");
+            restarted.WaitForWrites(1);
+            restarted.Complete(0, true, "fresh-caps", null);
+            Assert(freshCaps.GetAwaiter().GetResult() == "fresh-caps", "Fresh list request after failure must run on new worker.");
         }
     }
 
@@ -198,15 +269,62 @@ internal static class WorkerClientTests
         }
     }
 
+    private static void TestSplitCrlfAcrossReadBoundary()
+    {
+        string firstLine = new string('a', 4095);
+        string secondLine = "{\"id\":\"2\",\"success\":true,\"payload\":\"ok\"}";
+        using (ProcessWorkerConnection connection = new ProcessWorkerConnection(
+            new StringReader(firstLine + "\r\n" + secondLine + "\r\n"), null))
+        {
+            string readOne = connection.ReadLineAsync(4 * 1024 * 1024).GetAwaiter().GetResult();
+            string readTwo = connection.ReadLineAsync(4 * 1024 * 1024).GetAwaiter().GetResult();
+            string readThree = connection.ReadLineAsync(4 * 1024 * 1024).GetAwaiter().GetResult();
+            Assert(readOne == firstLine, "ReadLineAsync must trim CR when CRLF spans the 4096-char read boundary.");
+            Assert(readTwo == secondLine, "ReadLineAsync must preserve subsequent line after split CRLF.");
+            Assert(readThree == null, "ReadLineAsync must return null at clean EOF.");
+        }
+    }
+
+    private static void TestTruncatedMidLineEofPreservesErrorText()
+    {
+        using (ProcessWorkerConnection direct = new ProcessWorkerConnection(
+            new StringReader("{\"id\":\"abc\",\"partial\":true"), "stderr detail line"))
+        {
+            string line = direct.ReadLineAsync(4 * 1024 * 1024).GetAwaiter().GetResult();
+            Assert(line == null, "Truncated mid-line EOF without trailing newline must return null.");
+        }
+
+        ProcessWorkerConnection connection = new ProcessWorkerConnection(
+            new StringReader("{\"id\":\"abc\",\"partial\":true"), "stderr detail line");
+        SingleConnectionFactory factory = new SingleConnectionFactory(connection);
+        using (WorkerClient client = new WorkerClient("C:\\monitor-tools-test", factory))
+        {
+            InvalidOperationException error = ExpectFailure<InvalidOperationException>(
+                client.InvokeAsync(Request("ping"), 3000),
+                "Truncated mid-line EOF must fail with InvalidOperationException instead of returning partial JSON.");
+            Assert(error.Message.Contains("closed unexpectedly") && error.Message.Contains("stderr detail line"),
+                "Truncated mid-line EOF must route through unexpected-close handling and preserve ErrorText. Actual: " + error.Message);
+        }
+    }
+
     private static Dictionary<string, object> Request(string action)
     {
         return new Dictionary<string, object> { { "action", action } };
     }
 
-    private static void ExpectFailure<T>(Task<string> task, string message) where T : Exception
+    private static Dictionary<string, object> ListRequest(bool includeCapabilities, bool includeCurrentInput)
+    {
+        return new Dictionary<string, object> {
+            { "action", "list" },
+            { "includeCapabilities", includeCapabilities },
+            { "includeCurrentInput", includeCurrentInput }
+        };
+    }
+
+    private static T ExpectFailure<T>(Task<string> task, string message) where T : Exception
     {
         try { task.GetAwaiter().GetResult(); }
-        catch (T) { return; }
+        catch (T expected) { return expected; }
         catch (Exception error) { throw new InvalidOperationException(message + " Received " + error.GetType().Name + ".", error); }
         throw new InvalidOperationException(message + " The task succeeded unexpectedly.");
     }
@@ -214,6 +332,13 @@ internal static class WorkerClientTests
     private static void Assert(bool value, string message)
     {
         if (!value) throw new InvalidOperationException(message);
+    }
+
+    private sealed class SingleConnectionFactory : IWorkerConnectionFactory
+    {
+        private readonly IWorkerConnection connection;
+        internal SingleConnectionFactory(IWorkerConnection value) { connection = value; }
+        public IWorkerConnection Start(string root) { return connection; }
     }
 
     private sealed class FakeFactory : IWorkerConnectionFactory
@@ -330,8 +455,26 @@ internal static class WorkerStub
             Dictionary<string, object> request = json.Deserialize<Dictionary<string, object>>(line);
             string id = Convert.ToString(request["id"]);
             string action = Convert.ToString(request["action"]);
-            if (action == "eof") return 2;
-            string payload = action == "oversized" ? new string('x', 4 * 1024 * 1024 + 1) : String.Join(" ", args) + "|påss-✓";
+            if (action == "eof")
+            {
+                Console.Error.WriteLine("stub stderr crash detail");
+                Console.Error.Flush();
+                Console.Out.Write("{\"id\":\"" + id + "\",\"partial\":true");
+                Console.Out.Flush();
+                return 2;
+            }
+            string payload;
+            if (action == "oversized") payload = new string('x', 4 * 1024 * 1024 + 1);
+            else if (action == "split-crlf")
+            {
+                string probe = json.Serialize(new Dictionary<string, object> {
+                    { "id", id }, { "success", true },
+                    { "payload", "" }, { "error", null }
+                });
+                int pad = 4095 - probe.Length;
+                payload = pad > 0 ? new string('z', pad) : "z";
+            }
+            else payload = String.Join(" ", args) + "|påss-✓";
             Dictionary<string, object> response = new Dictionary<string, object> {
                 { "id", id }, { "success", true },
                 { "payload", payload }, { "error", null }

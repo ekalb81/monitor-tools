@@ -350,7 +350,7 @@ function Test-MonitorToolsConfig {
                         'input' { $inputs += [string]$field.Value }
                         { $_ -in @('brightness', 'volume') } {
                             $number = 0
-                            if (-not [int]::TryParse([string]$field.Value, [ref]$number) -or $number -lt 0 -or $number -gt 100) {
+                            if (-not [int]::TryParse([string]$field.Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or $number -lt 0 -or $number -gt 100) {
                                 throw "$($field.Name) must be an integer percentage from 0 to 100."
                             }
                         }
@@ -361,8 +361,10 @@ function Test-MonitorToolsConfig {
             else { throw "Invalid assignment for '$($assignment.Name)'." }
             foreach ($inputValue in $inputs) {
                 $inputNumber = 0
-                $validNumber = [int]::TryParse($inputValue, [ref]$inputNumber) -and $inputNumber -ge 0 -and $inputNumber -le 255
-                if (-not $validNumber -and $inputValue -notmatch '^(?i:0x[0-9a-f]{1,2}|vga1|dvi[12]|dp[12]|displayport[12]?|hdmi[12]?)$') {
+                $validNumber = ($inputValue -match '\A[0-9]{1,3}\z') -and
+                    [int]::TryParse($inputValue, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$inputNumber) -and
+                    $inputNumber -ge 0 -and $inputNumber -le 255
+                if (-not $validNumber -and $inputValue -notmatch '\A(?:0[xX][0-9a-fA-F]{1,2}|vga1|dvi[12]|dp[12]|displayport[12]?|hdmi[12]?)\z') {
                     throw "Unknown input source '$inputValue'."
                 }
             }
@@ -419,7 +421,7 @@ function Write-MonitorToolsOperation {
     param([Parameter(Mandatory = $true)]$Record, [string]$Directory = (Get-MonitorToolsLogDirectory))
     try {
         [void][IO.Directory]::CreateDirectory($Directory)
-        $name = 'operation-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffff') + '-' + [Guid]::NewGuid().ToString('N') + '.json'
+        $name = 'operation-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffff', [Globalization.CultureInfo]::InvariantCulture) + '-' + [Guid]::NewGuid().ToString('N') + '.json'
         $path = Join-Path $Directory $name
         [IO.File]::WriteAllText($path, ($Record | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
         # Only rotate our own records, retaining the newest 100 and at most 30 days.
@@ -428,7 +430,8 @@ function Write-MonitorToolsOperation {
             Sort-Object Name -Descending)
         for ($i = 0; $i -lt $records.Count; $i++) {
             if ($i -ge 100 -or $records[$i].LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-30)) {
-                [IO.File]::Delete($records[$i].FullName)
+                try { [IO.File]::Delete($records[$i].FullName) }
+                catch { Write-Warning "Could not remove old operation log '$($records[$i].FullName)': $($_.Exception.Message)" }
             }
         }
     }

@@ -47,13 +47,34 @@ $document = [ordered]@{
 # Retain consistent anonymous monitor keys, allowing profiles and results to correlate.
 $aliases = @{}
 $privateValues = [Collections.Generic.List[string]]::new()
+$privateKeyPattern = '(?i)serial|devicepath|hardwareid|identitykey|configpath|displaydevice|handle|adapterpath|monitorpath|adapterluid'
 foreach ($value in @($ConfigPath, $env:USERPROFILE, $env:COMPUTERNAME)) {
-    if (-not [string]::IsNullOrWhiteSpace($value)) { $privateValues.Add($value) }
+    if (-not [string]::IsNullOrWhiteSpace($value) -and -not $privateValues.Contains($value)) { $privateValues.Add($value) }
 }
-foreach ($monitor in $inventory) {
-    foreach ($field in @('Serial', 'DevicePath', 'IdentityKey', 'HardwareId')) {
-        $value = [string](Get-MonitorToolsProperty $monitor $field)
-        if (-not [string]::IsNullOrWhiteSpace($value)) { $privateValues.Add($value) }
+function Add-DiagnosticSecrets {
+    param($Value)
+    if ($null -eq $Value -or $Value -is [string] -or $Value -is [ValueType]) { return }
+    if ($Value -is [System.Collections.IDictionary]) {
+        foreach ($key in @($Value.Keys)) {
+            $child = $Value[$key]
+            if ([string]$key -match $privateKeyPattern -and $child -is [string] -and -not [string]::IsNullOrWhiteSpace($child) -and -not $privateValues.Contains($child)) {
+                $privateValues.Add($child)
+            }
+            Add-DiagnosticSecrets $child
+        }
+        return
+    }
+    if ($Value -is [pscustomobject]) {
+        foreach ($prop in $Value.PSObject.Properties) {
+            if ($prop.Name -match $privateKeyPattern -and $prop.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($prop.Value) -and -not $privateValues.Contains($prop.Value)) {
+                $privateValues.Add($prop.Value)
+            }
+            Add-DiagnosticSecrets $prop.Value
+        }
+        return
+    }
+    if ($Value -is [Collections.IEnumerable]) {
+        foreach ($item in $Value) { Add-DiagnosticSecrets $item }
     }
 }
 function Protect-DiagnosticValue {
@@ -76,9 +97,9 @@ function Protect-DiagnosticValue {
     if ($Value -is [ValueType]) { return $Value }
     if ($Value -is [System.Collections.IDictionary] -or $Value -is [pscustomobject]) {
         $result = [ordered]@{}
-        $properties = if ($Value -is [System.Collections.IDictionary]) { @($Value.Keys) } else { @($Value.PSObject.Properties.Name) }
+        $properties = if ($Value -is [System.Collections.IDictionary]) { @($Value.Keys) } else { @($Value.PSObject.Properties | ForEach-Object { $_.Name }) }
         foreach ($key in $properties) {
-            if ($key -match '(?i)serial|devicepath|hardwareid|identitykey|configpath|displaydevice|handle') { continue }
+            if ([string]$key -match $privateKeyPattern) { continue }
             $child = Get-MonitorToolsProperty $Value $key
             $result[(Protect-DiagnosticValue ([string]$key))] = Protect-DiagnosticValue $child
         }
@@ -89,7 +110,10 @@ function Protect-DiagnosticValue {
     }
     return [string]$Value
 }
-if (-not $IncludeIdentifiers) { $document = Protect-DiagnosticValue $document }
+if (-not $IncludeIdentifiers) {
+    Add-DiagnosticSecrets $document
+    $document = Protect-DiagnosticValue $document
+}
 $destination = [IO.Path]::GetFullPath($OutputPath)
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
 [IO.File]::WriteAllText($destination, ($document | ConvertTo-Json -Depth 40), [Text.UTF8Encoding]::new($false))

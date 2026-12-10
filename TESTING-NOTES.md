@@ -2,6 +2,18 @@
 
 This file captures the important observed behaviors from interactive testing so they are not lost.
 
+## Review remediation checks (December 10, 2026 — 2.1.1)
+
+No physical monitor switching (`SetVCPFeature`) was performed and nothing was installed; all results below come from software-only validation with mock hardware and isolated temporary directories (`%LOCALAPPDATA%\Monitor Tools` remained untouched). See the [session handoff](docs/SESSION-HANDOFF.md) for the remediation summary.
+
+- **Build (`2.1.1`):** `Build-Setup.ps1` compiled `dist\Setup.exe` (`2.1.1.0`), `MonitorTools.exe`, and `MonitorTools.Worker.exe` with embedded Windows 10/11 manifests.
+- **Test suites (Windows PowerShell `5.1.26100.9818` and PowerShell `7.6.10`):**
+  - `Run-AllTests.ps1 -IncludeExecutable` passed on Windows PowerShell `5.1.26100.9818` (`All suites passed.`).
+  - `Run-AllTests.ps1` passed on PowerShell `7.6.10` (`All suites passed.`).
+  - Both worker suites (`Test-WorkerClient.ps1` and `Test-WorkerService.ps1`) passed under both code pages `437` and `65001` (UTF-8 parent console).
+  - `tools\Check-Documentation.ps1` passed (`12 Markdown files, 36 relative links/anchors, code fences, and 1 JSON example(s)`).
+- **Visual pixel comparison (`9/9`):** All 9 visual fixtures (`setup-default`, `setup-verified`, `setup-failure`, `setup-busy`, `setup-compact`, `setup-scroll`, `editor-default`, `editor-compact`, `editor-edited`) ran and passed pixel comparison (`pixelComparison.status = "compared"`, `ClearType` matched baseline, `changedPixels = 0` across all 9 fixtures, verified in `build/visual-tests/index.html`).
+
 ## Changed EDID product codes (December 9, 2026)
 
 - Hardware: three Samsung Odyssey G60SD monitors on Twingo. `Switch-MonitorInput.ps1 -List` reported product codes `75D2` (left, serial `HNAY501078`) and `75C9` (right, serial `HNAY702407`); the saved configuration recorded `75C2` for both. Center (`75CB`, `HNAX803458`) was unchanged. The changed product codes produced new stable IDs, and the `other-pc` hotkey failed with "Monitor target ... was not found" before any write.

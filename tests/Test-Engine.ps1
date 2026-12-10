@@ -292,7 +292,6 @@ Write-Output 'H2_AMBIGUITY_OK'
         profiles = [ordered]@{
             dup_input = [ordered]@{ 'all' = 'hdmi1'; $ids[0] = 'displayport1' }
             dup_brightness = [ordered]@{ 'all' = [ordered]@{ input = 'hdmi1'; brightness = 50 }; $ids[0] = [ordered]@{ brightness = 75 } }
-            invalid_after_scene = [ordered]@{ $ids[0] = [ordered]@{ brightness = 50 }; $ids[1] = '0015' }
             distinct_features = [ordered]@{ $ids[0] = 'hdmi1'; '1' = [ordered]@{ brightness = 50 } }
         }
     } | ConvertTo-Json -Depth 10))
@@ -308,11 +307,50 @@ Write-Output 'H2_AMBIGUITY_OK'
     Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Duplicate brightness target performs zero writes'
     Assert-Released
 
+    $m10InvalidConfig = Join-Path $testRoot 'm10-invalid-after-scene.json'
+    [IO.File]::WriteAllText($m10InvalidConfig, ([ordered]@{
+        schemaVersion = 2
+        profiles = [ordered]@{
+            invalid_after_scene = [ordered]@{ $ids[0] = [ordered]@{ brightness = 50 }; $ids[1] = '0015' }
+        }
+    } | ConvertTo-Json -Depth 10))
     [MockDdcCiForTests]::Reset(2)
-    Assert-Throws { & $engine -Profile invalid_after_scene -ConfigPath $m10Config -PassThru } '*Unknown input source*'
+    Assert-Throws { & $engine -Profile invalid_after_scene -ConfigPath $m10InvalidConfig -PassThru } '*Unknown input source*'
     Assert-Equal ([MockDdcCiForTests]::VcpReads.Count) 0 'Invalid second assignment prevents VCP range reads on earlier scenes'
     Assert-Equal ([MockDdcCiForTests]::Writes.Count) 0 'Invalid second assignment prevents writes'
     Assert-Released
+
+    $m10PlanChildPath = Join-Path $testRoot 'm10-plan-child.ps1'
+    $m10PlanChild = @'
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -Path '__MOCK__'
+__PLAN_HELPERS__
+[MockDdcCiForTests]::Reset(2)
+$inv = Get-PhysicalMonitorInventory
+$assignments = @(
+    [pscustomobject]@{ Target = '__ID0__'; Input = $null; Brightness = 50; Volume = $null }
+    [pscustomobject]@{ Target = '__ID1__'; Input = '0015'; Brightness = $null; Volume = $null }
+)
+try {
+    $null = New-MonitorPlan -Inventory $inv -Assignments $assignments
+    exit 2
+}
+catch {
+    if ($_.Exception.Message -notlike '*Unknown input source*') { Write-Error $_; exit 3 }
+}
+finally {
+    Close-PhysicalMonitorInventory $inv
+}
+if ([MockDdcCiForTests]::VcpReads.Count -ne 0) { exit 4 }
+if ([MockDdcCiForTests]::Writes.Count -ne 0) { exit 5 }
+if (([MockDdcCiForTests]::Released -join ',') -cne ([MockDdcCiForTests]::Acquired -join ',')) { exit 6 }
+Write-Output 'M10_PLAN_OK'
+'@
+    [IO.File]::WriteAllText($m10PlanChildPath, $m10PlanChild.Replace('__MOCK__', (Join-Path $PSScriptRoot 'MockDdcCi.cs')).Replace('__PLAN_HELPERS__', $planHelperScript).Replace('__ID0__', $ids[0]).Replace('__ID1__', $ids[1]))
+    $m10PlanOutput = (& (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $m10PlanChildPath 2>&1 | Out-String)
+    Assert-Equal $LASTEXITCODE 0 'M10 New-MonitorPlan child exit code'
+    Assert-True ($m10PlanOutput -match 'M10_PLAN_OK') 'New-MonitorPlan pass-1 guard rejects invalid second assignment before VCP range reads on earlier scenes'
 
     [MockDdcCiForTests]::Reset(2)
     $distinctResult = @(& $engine -Profile distinct_features -ConfigPath $m10Config -PassThru)

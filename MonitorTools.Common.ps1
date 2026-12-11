@@ -324,10 +324,32 @@ function Get-MonitorToolsCompatibilityInfo {
 
 function Test-MonitorToolsConfig {
     param([Parameter(Mandatory = $true)]$Config)
+    # Inspect schemaVersion before JSON round-tripping so PowerShell 5.1 does not collapse 1.0 to 1,
+    # and check runtime types strictly so -notin cannot coerce $true or floating-point values.
+    $hasVersion = $false
+    $version = $null
+    if ($Config -is [System.Collections.IDictionary]) {
+        foreach ($key in $Config.Keys) {
+            if ([string]::Equals([string]$key, 'schemaVersion', [StringComparison]::OrdinalIgnoreCase)) {
+                $hasVersion = $true
+                $version = $Config[$key]
+                break
+            }
+        }
+    }
+    elseif ($null -ne $Config.PSObject.Properties['schemaVersion']) {
+        $hasVersion = $true
+        $version = $Config.PSObject.Properties['schemaVersion'].Value
+    }
+    if ($hasVersion) {
+        $isInteger = $version -is [byte] -or $version -is [sbyte] -or $version -is [int16] -or $version -is [uint16] -or
+            $version -is [int32] -or $version -is [uint32] -or $version -is [int64] -or $version -is [uint64]
+        $validVersion = ($isInteger -and ($version -eq 1 -or $version -eq 2)) -or
+            ($version -is [string] -and ($version -ceq '1' -or $version -ceq '2'))
+        if (-not $validVersion) { throw "Unsupported configuration schema version '$version'. Upgrade Monitor Tools before editing this file." }
+    }
     # Normalize dictionaries and PSCustomObjects without changing the caller's object.
     $value = $Config | ConvertTo-Json -Depth 30 | ConvertFrom-Json
-    $version = Get-MonitorToolsProperty $value 'schemaVersion' 1
-    if ($version -notin @(1, 2)) { throw "Unsupported configuration schema version '$version'. Upgrade Monitor Tools before editing this file." }
     $profiles = Get-MonitorToolsProperty $value 'profiles'
     if ($null -eq $profiles -or $profiles -isnot [pscustomobject]) { throw "Configuration requires a 'profiles' object." }
     $names = @($profiles.PSObject.Properties)

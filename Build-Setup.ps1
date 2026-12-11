@@ -189,7 +189,7 @@ $names = @(
     'Switch-MonitorInput.ps1', 'Run-Profile.ps1', 'Install-ProfileHotkeys.ps1', 'Install.ps1',
     'Repair.ps1', 'Uninstall.ps1', 'MonitorTools.Common.ps1', 'Export-Diagnostics.ps1',
     'monitor-compatibility.json', 'VERSION', 'Setup.cmd', 'This-PC.cmd', 'Other-PC.cmd',
-    'Switch-To-This-PC.cmd', 'Switch-To-Other-PC.cmd', 'README.md', 'TESTING-NOTES.md',
+    'Switch-To-This-PC.cmd', 'Switch-To-Other-PC.cmd', 'README.md', 'TESTING-NOTES.md', 'LICENSE',
     'installer\Detect-Monitors.ps1'
 )
 $folders = @('docs', 'examples')

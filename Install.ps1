@@ -529,7 +529,7 @@ try {
     }
     $managedPaths = New-Object System.Collections.Generic.List[string]
     $files = @($requiredFiles | ForEach-Object { Get-Item -LiteralPath (Join-Path $PSScriptRoot $_) })
-    foreach ($name in @('TESTING-NOTES.md', 'Export-Diagnostics.ps1', 'monitor-compatibility.json',
+    foreach ($name in @('TESTING-NOTES.md', 'LICENSE', 'Export-Diagnostics.ps1', 'monitor-compatibility.json',
             'Setup.exe', 'docs', 'examples', 'app')) {
         $optionalPath = Join-Path $PSScriptRoot $name
         if (Test-Path -LiteralPath $optionalPath) {

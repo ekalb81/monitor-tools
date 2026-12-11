@@ -128,7 +128,7 @@ try {
 }
 finally { $archive.Dispose(); $payload.Dispose() }
 foreach ($required in @('Install.ps1', 'Repair.ps1', 'Uninstall.ps1', 'MonitorTools.Common.ps1', 'Switch-MonitorInput.ps1',
-        'Detect-Monitors.ps1', 'README.md', 'VERSION', 'app/MonitorTools.exe', 'app/MonitorTools.Worker.exe')) {
+        'Detect-Monitors.ps1', 'README.md', 'LICENSE', 'VERSION', 'app/MonitorTools.exe', 'app/MonitorTools.Worker.exe')) {
     if ($entries -notcontains $required) { throw "The payload is missing '$required'." }
 }
 $forbidden = @($entries | Where-Object { $_ -like 'tests/*' -or $_ -eq 'AGENTS.md' -or $_ -eq 'app/Invoke-TrayCommand.ps1' -or $_ -like '*.cs' -or $_ -like '*.manifest' })

@@ -24,6 +24,15 @@ try {
     Assert ([IO.File]::ReadAllText($backup[0].FullName) -ceq $original) 'Backup preserves exact original'
     foreach ($invalid in @(
         '{"schemaVersion":99,"profiles":{"a":{}}}',
+        '{"schemaVersion":0,"profiles":{"a":{}}}',
+        '{"schemaVersion":true,"profiles":{"a":{}}}',
+        '{"schemaVersion":false,"profiles":{"a":{}}}',
+        '{"schemaVersion":1.0,"profiles":{"a":{}}}',
+        '{"schemaVersion":2.0,"profiles":{"a":{}}}',
+        '{"schemaVersion":1.5,"profiles":{"a":{}}}',
+        '{"schemaVersion":null,"profiles":{"a":{}}}',
+        '{"schemaVersion":"01","profiles":{"a":{}}}',
+        '{"schemaVersion":" 1 ","profiles":{"a":{}}}',
         '{"profiles":{"a":{"left":{"brightness":101}}}}',
         '{"profiles":{"a":{"left":{"brightness":"+50"}}}}',
         '{"profiles":{"a":{"left":{"brightness":"-1"}}}}',
